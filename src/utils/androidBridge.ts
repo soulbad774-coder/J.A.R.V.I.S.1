@@ -111,8 +111,15 @@ export interface NativeWakeServiceStatus {
 export interface JarvisAndroidBridgeApi {
   version?: string;
   androidSdkInt?: number;
+  getVersion?: () => string;
+  getDeviceTelemetry?: () => string;
   openApp?: (packageName: string) => boolean;
   toggleFlashlight?: (on: boolean) => boolean;
+  openAndroidSettings?: (section: string) => boolean;
+  speakNative?: (text: string, bcp47: string, speed: number, pitch: number) => boolean;
+  stopNativeSpeech?: () => boolean;
+  startNativeLiveVoice?: (bcp47: string) => boolean;
+  stopNativeLiveVoice?: () => boolean;
   startWakeWordService?: () => boolean | string;
   stopWakeWordService?: () => boolean;
   pauseWakeWordForLiveVoice?: () => boolean;
@@ -128,6 +135,9 @@ declare global {
     __jarvisOnWakeWordDetected?: (payload?: { phrase?: string; language?: string }) => void;
     __jarvisOnVoiceCommand?: (transcript: string) => void;
     __jarvisOnServiceStatusChanged?: (statusJson: string | NativeWakeServiceStatus) => void;
+    __jarvisOnNativeTtsDone?: () => void;
+    __jarvisOnNativeLiveState?: (state: string, detail: string) => void;
+    __jarvisOnNativeInputLevel?: (rms: number) => void;
   }
 }
 
@@ -182,7 +192,7 @@ export function getNativeWakeServiceStatus(
       batteryOptimizationIgnored: false,
       mode: 'browser-foreground-only',
       detail:
-        'Browser mode supports hands-free "Hey Jarvis" while this tab is open. Minimized or lock-screen background listening requires the Native Android APK foreground service (android-native/JarvisWakeWordService.kt).',
+        'Browser mode supports hands-free "Hey Jarvis" while this tab is open. Minimized or lock-screen background listening is supported inside the J.A.R.V.I.S. Android APK foreground service.',
     };
   }
 
@@ -195,7 +205,7 @@ export function getNativeWakeServiceStatus(
     batteryOptimizationIgnored: false,
     mode: 'unavailable',
     detail:
-      'Continuous wake-word listening is not supported in this browser. Install the Native Android APK shell (android-native/JarvisWakeWordService.kt) for background foreground-service wake detection.',
+      'Continuous wake-word listening is not supported in this browser. Install the J.A.R.V.I.S. Android APK for native Android 15 foreground-service wake detection.',
   };
 }
 
@@ -227,12 +237,43 @@ export async function detectDeviceEnvironment(): Promise<DeviceEnvironmentSnapsh
   let batterySupported = false;
   let batteryLevel: number | null = null;
   let batteryCharging: boolean | null = null;
+  let nativeDeviceLabel = '';
+  let nativeSpeechSupported = false;
+  let nativeTtsSupported = false;
+
+  // Prefer real Android BatteryManager & hardware telemetry when inside the installed APK
+  if (window.JarvisAndroidBridge?.getDeviceTelemetry) {
+    try {
+      const parsed = JSON.parse(window.JarvisAndroidBridge.getDeviceTelemetry()) as {
+        manufacturer?: string;
+        model?: string;
+        androidRelease?: string;
+        batterySupported?: boolean;
+        batteryLevel?: number | null;
+        batteryCharging?: boolean;
+        speechRecognitionAvailable?: boolean;
+        ttsReady?: boolean;
+      };
+      if (parsed.batterySupported && typeof parsed.batteryLevel === 'number') {
+        batterySupported = true;
+        batteryLevel = parsed.batteryLevel;
+        batteryCharging = Boolean(parsed.batteryCharging);
+      }
+      if (parsed.manufacturer || parsed.model) {
+        nativeDeviceLabel = `${parsed.manufacturer ?? ''} ${parsed.model ?? ''} (Android ${parsed.androidRelease ?? ''})`.trim();
+      }
+      nativeSpeechSupported = Boolean(parsed.speechRecognitionAvailable);
+      nativeTtsSupported = Boolean(parsed.ttsReady);
+    } catch {
+      // Fallback to browser APIs below
+    }
+  }
 
   const navWithBattery = navigator as Navigator & {
     getBattery?: () => Promise<{ level: number; charging: boolean }>;
   };
 
-  if (typeof navWithBattery.getBattery === 'function') {
+  if (!batterySupported && typeof navWithBattery.getBattery === 'function') {
     try {
       const bat = await navWithBattery.getBattery();
       batterySupported = true;
@@ -256,12 +297,14 @@ export async function detectDeviceEnvironment(): Promise<DeviceEnvironmentSnapsh
     batteryCharging,
     nativeBridgeDetected,
     speechRecognitionSupported: Boolean(
-      speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition
+      nativeSpeechSupported || speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition
     ),
-    speechSynthesisSupported: 'speechSynthesis' in window,
+    speechSynthesisSupported: Boolean(nativeTtsSupported || 'speechSynthesis' in window),
     mediaDevicesSupported: Boolean(navigator.mediaDevices?.getUserMedia),
-    userAgentSummary: nativeBridgeDetected
-      ? 'Android Native APK Shell'
+    userAgentSummary: nativeDeviceLabel
+      ? nativeDeviceLabel
+      : nativeBridgeDetected
+      ? 'Android Native APK'
       : isAndroid
       ? 'Android Mobile Web'
       : 'Desktop Web Browser',

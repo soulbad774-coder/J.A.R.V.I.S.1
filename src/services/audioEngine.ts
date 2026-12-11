@@ -49,6 +49,8 @@ export class JarvisAudioEngine {
   private isSpeakingNow = false;
   private speakingChangeCb: ((speaking: boolean) => void) | null = null;
   private outputLevelCb: ((rms: number) => void) | null = null;
+  private localRecognition: { stop?: () => void; abort?: () => void } | null = null;
+  private localLiveActive = false;
 
   public ensureOutputContext(): AudioContext {
     if (!this.outputCtx || this.outputCtx.state === 'closed') {
@@ -97,6 +99,13 @@ export class JarvisAudioEngine {
       this.currentHtmlAudio.pause();
       this.currentHtmlAudio.src = '';
       this.currentHtmlAudio = null;
+    }
+    if (typeof window !== 'undefined' && window.JarvisAndroidBridge?.stopNativeSpeech) {
+      try {
+        window.JarvisAndroidBridge.stopNativeSpeech();
+      } catch {
+        // ignore
+      }
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
@@ -158,12 +167,133 @@ export class JarvisAudioEngine {
 
   public async connectLiveVoice(
     settings: VoiceSettings,
-    callbacks: LiveSessionCallbacks
+    callbacks: LiveSessionCallbacks,
+    options?: {
+      useServerStream?: boolean;
+      languageBcp47?: string;
+      onLocalCommand?: (transcript: string) => void;
+    }
   ): Promise<void> {
     this.disconnectLiveVoice();
     this.speakingChangeCb = callbacks.onSpeakingChange;
     this.outputLevelCb = callbacks.onOutputLevel;
     this.setVolume(settings.volume);
+
+    const useServerStream = options?.useServerStream !== false;
+    const langTag = options?.languageBcp47 || 'en-US';
+
+    // Standalone Android APK or Local Zero-Key Mode: use built-in Android SpeechRecognizer or browser SpeechRecognition
+    if (!useServerStream) {
+      if (typeof window !== 'undefined' && window.JarvisAndroidBridge?.startNativeLiveVoice) {
+        this.localLiveActive = true;
+        window.__jarvisOnNativeLiveState = (state: string, detail: string) => {
+          if (state === 'connected') {
+            callbacks.onStatusChange('connected', detail);
+          } else if (state === 'error') {
+            this.localLiveActive = false;
+            callbacks.onStatusChange('error', detail);
+          } else {
+            this.localLiveActive = false;
+            callbacks.onStatusChange('disconnected', detail);
+          }
+        };
+        window.__jarvisOnNativeInputLevel = (rms: number) => {
+          callbacks.onInputLevel(Math.max(0, Math.min(1, Number(rms) || 0)));
+        };
+        callbacks.onStatusChange('connecting', 'Starting built-in Android Live Voice...');
+        const ok = window.JarvisAndroidBridge.startNativeLiveVoice(langTag);
+        if (!ok) {
+          this.localLiveActive = false;
+        }
+        return;
+      }
+
+      const speechWin = window as unknown as {
+        SpeechRecognition?: new () => {
+          continuous: boolean;
+          interimResults: boolean;
+          lang: string;
+          onstart: (() => void) | null;
+          onresult: ((ev: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onerror: ((ev: { error?: string }) => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+          abort: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          continuous: boolean;
+          interimResults: boolean;
+          lang: string;
+          onstart: (() => void) | null;
+          onresult: ((ev: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+          onerror: ((ev: { error?: string }) => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          stop: () => void;
+          abort: () => void;
+        };
+      };
+      const SpeechCtor = speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition;
+      if (!SpeechCtor) {
+        callbacks.onStatusChange(
+          'error',
+          'Built-in speech recognition is unavailable in this browser. Install the J.A.R.V.I.S. Android APK or use Chrome/Edge for local Live Voice.'
+        );
+        return;
+      }
+
+      this.localLiveActive = true;
+      const startBrowserRecognizer = () => {
+        if (!this.localLiveActive) return;
+        try {
+          const rec = new SpeechCtor();
+          rec.continuous = true;
+          rec.interimResults = false;
+          rec.lang = langTag;
+          this.localRecognition = rec;
+          rec.onstart = () => {
+            callbacks.onStatusChange(
+              'connected',
+              'Built-in device Live Voice active (zero API keys).'
+            );
+          };
+          rec.onresult = (ev) => {
+            for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
+              const item = ev.results[i];
+              if (item?.isFinal) {
+                const spoken = item[0]?.transcript?.trim();
+                if (spoken) {
+                  options?.onLocalCommand?.(spoken);
+                }
+              }
+            }
+          };
+          rec.onerror = (ev) => {
+            if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+              this.localLiveActive = false;
+              callbacks.onStatusChange('error', 'Microphone permission denied for Live Voice.');
+            }
+          };
+          rec.onend = () => {
+            if (this.localLiveActive) {
+              window.setTimeout(startBrowserRecognizer, 300);
+            }
+          };
+          rec.start();
+        } catch (err) {
+          this.localLiveActive = false;
+          callbacks.onStatusChange(
+            'error',
+            err instanceof Error ? err.message : 'Unable to start built-in Live Voice.'
+          );
+        }
+      };
+
+      callbacks.onStatusChange('connecting', 'Initializing built-in device Live Voice...');
+      startBrowserRecognizer();
+      return;
+    }
 
     if (!navigator.mediaDevices?.getUserMedia) {
       callbacks.onStatusChange(
@@ -320,6 +450,27 @@ export class JarvisAudioEngine {
   }
 
   public disconnectLiveVoice() {
+    this.localLiveActive = false;
+    if (this.localRecognition) {
+      try {
+        this.localRecognition.stop?.();
+        this.localRecognition.abort?.();
+      } catch {
+        // ignore
+      }
+      this.localRecognition = null;
+    }
+    if (typeof window !== 'undefined' && window.JarvisAndroidBridge?.stopNativeLiveVoice) {
+      try {
+        window.JarvisAndroidBridge.stopNativeLiveVoice();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof window !== 'undefined') {
+      delete window.__jarvisOnNativeLiveState;
+      delete window.__jarvisOnNativeInputLevel;
+    }
     this.stopMicrophoneCapture();
     this.stopSpeaking();
     if (this.ws) {
@@ -373,16 +524,20 @@ export class JarvisAudioEngine {
   }
 
   /**
-   * Real audible TTS playback via server neural TTS with automatic language-matched Web Speech API fallback.
+   * Real audible TTS playback:
+   * 1. Server neural TTS (only when connected to an online server with neural TTS available)
+   * 2. Native Android TextToSpeech via window.JarvisAndroidBridge (zero API keys, works offline in APK)
+   * 3. Browser Web Speech API with automatic English/Hindi/Hinglish/Urdu voice matching
    */
   public async speakText(
     text: string,
     settings: VoiceSettings,
     onSpeakingChange?: (speaking: boolean) => void,
-    languageOverride?: DetectedLanguage
+    languageOverride?: DetectedLanguage,
+    preferServerTts = true
   ): Promise<{
     ok: boolean;
-    engine: 'neural' | 'browser-fallback' | 'none';
+    engine: 'neural' | 'android-native' | 'browser-fallback' | 'none';
     languageCode: DetectedLangCode;
     bcp47: string;
     error?: string;
@@ -399,58 +554,91 @@ export class JarvisAudioEngine {
         ? languageOverride
         : textLang;
 
-    try {
-      const res = await fetch('/api/voice/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: text.slice(0, 1000),
-          voiceName: settings.voiceName,
-          persona: settings.persona,
-          speed: settings.speed,
+    if (preferServerTts) {
+      try {
+        const res = await fetch('/api/voice/tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: text.slice(0, 1000),
+            voiceName: settings.voiceName,
+            persona: settings.persona,
+            speed: settings.speed,
+            languageCode: resolvedLang.code,
+            bcp47: resolvedLang.bcp47,
+          }),
+        });
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            audioBase64?: string;
+            mimeType?: string;
+            languageCode?: DetectedLangCode;
+            bcp47?: string;
+          };
+          if (data.audioBase64) {
+            const audio = new Audio(`data:${data.mimeType ?? 'audio/wav'};base64,${data.audioBase64}`);
+            audio.volume = this.volume;
+            audio.playbackRate = Math.max(0.65, Math.min(1.6, settings.speed));
+            this.currentHtmlAudio = audio;
+            this.setSpeakingState(true);
+
+            await new Promise<void>((resolve, reject) => {
+              audio.onended = () => {
+                this.setSpeakingState(false);
+                this.currentHtmlAudio = null;
+                resolve();
+              };
+              audio.onerror = () => {
+                this.setSpeakingState(false);
+                this.currentHtmlAudio = null;
+                reject(new Error('Browser audio element failed to play WAV payload.'));
+              };
+              audio.play().catch(reject);
+            });
+
+            return {
+              ok: true,
+              engine: 'neural',
+              languageCode: data.languageCode ?? resolvedLang.code,
+              bcp47: data.bcp47 ?? resolvedLang.bcp47,
+            };
+          }
+        }
+      } catch {
+        // Fall through to native Android TTS or browser speech synthesis
+      }
+    }
+
+    // Native Android TextToSpeech (built-in Android engine — zero API keys)
+    if (typeof window !== 'undefined' && window.JarvisAndroidBridge?.speakNative) {
+      const started = window.JarvisAndroidBridge.speakNative(
+        text.slice(0, 900),
+        resolvedLang.bcp47,
+        settings.speed,
+        settings.pitch
+      );
+      if (started) {
+        this.setSpeakingState(true);
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            delete window.__jarvisOnNativeTtsDone;
+            this.setSpeakingState(false);
+            resolve();
+          };
+          window.__jarvisOnNativeTtsDone = finish;
+          window.setTimeout(finish, Math.max(2500, Math.min(18000, text.length * 95)));
+        });
+        return {
+          ok: true,
+          engine: 'android-native',
           languageCode: resolvedLang.code,
           bcp47: resolvedLang.bcp47,
-        }),
-      });
-
-      if (res.ok) {
-        const data = (await res.json()) as {
-          audioBase64?: string;
-          mimeType?: string;
-          languageCode?: DetectedLangCode;
-          bcp47?: string;
         };
-        if (data.audioBase64) {
-          const audio = new Audio(`data:${data.mimeType ?? 'audio/wav'};base64,${data.audioBase64}`);
-          audio.volume = this.volume;
-          audio.playbackRate = Math.max(0.65, Math.min(1.6, settings.speed));
-          this.currentHtmlAudio = audio;
-          this.setSpeakingState(true);
-
-          await new Promise<void>((resolve, reject) => {
-            audio.onended = () => {
-              this.setSpeakingState(false);
-              this.currentHtmlAudio = null;
-              resolve();
-            };
-            audio.onerror = () => {
-              this.setSpeakingState(false);
-              this.currentHtmlAudio = null;
-              reject(new Error('Browser audio element failed to play WAV payload.'));
-            };
-            audio.play().catch(reject);
-          });
-
-          return {
-            ok: true,
-            engine: 'neural',
-            languageCode: data.languageCode ?? resolvedLang.code,
-            bcp47: data.bcp47 ?? resolvedLang.bcp47,
-          };
-        }
       }
-    } catch {
-      // Fall through to browser speech synthesis fallback
     }
 
     // Automatic fallback voice via built-in browser Web Speech API with language + persona matching

@@ -11,9 +11,6 @@ import {
   Plus,
   LogOut,
   Settings2,
-  ExternalLink,
-  Copy,
-  Check,
   RefreshCw,
   ShieldCheck,
   UserCheck,
@@ -115,7 +112,6 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
     tone: 'success' | 'error' | 'info';
     text: string;
   } | null>(null);
-  const [copiedCallback, setCopiedCallback] = useState(false);
 
   const providerMap = useMemo(() => {
     const map = new Map<string, ThirdPartyProviderInfo>();
@@ -173,10 +169,6 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
     [query, category]
   );
 
-  const callbackUrl =
-    oauthOverview?.callbackUrl ||
-    (typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback');
-
   const handleGoogleConnectClick = async () => {
     setConnectingId('google');
     setFeedbackBanner(null);
@@ -207,7 +199,7 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
         setSelectedService(svc);
         onLogActivity(
           'OAuth Setup Required',
-          `${svc.name} requires ${providerInfo?.clientIdEnv || 'OAuth credentials'} in Settings > Secrets`,
+          `${svc.name} official OAuth app sign-in is not provisioned in this build`,
           'info'
         );
         return;
@@ -269,16 +261,6 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
     }
   };
 
-  const handleCopyCallback = async () => {
-    try {
-      await navigator.clipboard.writeText(callbackUrl);
-      setCopiedCallback(true);
-      window.setTimeout(() => setCopiedCallback(false), 1800);
-    } catch {
-      // clipboard unavailable
-    }
-  };
-
   const renderServiceCard = (svc: MarketplaceService, isConnected: boolean) => {
     const monogram = SERVICE_MONOGRAMS[svc.id] ?? svc.name.slice(0, 2).toUpperCase();
     const providerInfo = svc.oauthProviderId ? providerMap.get(svc.oauthProviderId) : undefined;
@@ -303,7 +285,7 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
         liveStatusText = 'Ready to Connect (OAuth 2.0)';
         statusTone = 'text-sky-400';
       } else {
-        liveStatusText = 'OAuth Keys Needed';
+        liveStatusText = 'Setup Required';
         statusTone = 'text-amber-400';
       }
     } else if (svc.status === 'requires_android_bridge') {
@@ -471,7 +453,7 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
                   ? 'Authorizing...'
                   : providerInfo?.configured
                   ? 'Connect'
-                  : 'Configure OAuth'}
+                  : 'Setup Required'}
               </button>
             ) : (
               <button
@@ -932,70 +914,25 @@ export const MarketplaceHub: React.FC<MarketplaceHubProps> = ({
                   </div>
                 </div>
 
-                {/* Official Third-Party OAuth Credentials Setup Guide (Secrets live on Server Only) */}
-                {selectedProviderInfo && (
-                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-2.5 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-amber-200">
-                        {selectedProviderInfo.configured
-                          ? 'Server OAuth Credentials Ready'
-                          : 'Official OAuth App Setup Required'}
-                      </span>
-                      <a
-                        href={selectedProviderInfo.developerDashboardUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
-                      >
-                        <span>Developer Console</span>
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                {/* Honest Official OAuth Status (Zero API Key / Secret Prompts) */}
+                {selectedProviderInfo ? (
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3.5 space-y-1.5 text-xs">
+                    <div className="font-semibold text-amber-200">
+                      {selectedProviderInfo.configured
+                        ? 'Official OAuth 2.0 Sign-In Ready'
+                        : 'Setup Required (Official OAuth Not Provisioned)'}
                     </div>
-
-                    {!selectedProviderInfo.configured && (
-                      <p className="text-slate-300">
-                        For security, OAuth client secrets are never entered in the browser. Add{' '}
-                        <code className="font-mono text-sky-300">
-                          {selectedProviderInfo.clientIdEnv}
-                        </code>{' '}
-                        and{' '}
-                        <code className="font-mono text-sky-300">
-                          {selectedProviderInfo.clientSecretEnv}
-                        </code>{' '}
-                        in <strong className="text-slate-100">Settings &gt; Secrets</strong>, then register this Authorized Redirect URI in {selectedService.name}:
-                      </p>
-                    )}
-
-                    <div className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#050811] px-2.5 py-2">
-                      <code className="font-mono text-[11px] text-sky-300 break-all">
-                        {callbackUrl}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyCallback()}
-                        className="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-[11px] text-slate-200 hover:border-sky-400 shrink-0 cursor-pointer"
-                      >
-                        {copiedCallback ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-400" />
-                            <span>Copied</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            <span>Copy</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
+                    <p className="text-slate-300 leading-relaxed">
+                      {selectedProviderInfo.configured
+                        ? `Tap Connect ${selectedService.name} below to authorize via the official ${selectedService.name} OAuth 2.0 sign-in window.`
+                        : `${selectedService.name} uses official OAuth 2.0 sign-in, which is not yet provisioned for this build. J.A.R.V.I.S. never asks you to paste API keys, client secrets, or personal access tokens.`}
+                    </p>
                   </div>
-                )}
-
-                {!selectedProviderInfo && !selectedService.isGoogleWorkspace && (
+                ) : !selectedService.isGoogleWorkspace ? (
                   <div className="rounded-lg border border-slate-800 bg-[#060B18] p-3.5 text-xs text-amber-300">
                     {selectedService.missingRequirement}
                   </div>
-                )}
+                ) : null}
 
                 <p className="text-[11px] text-slate-400">
                   Security Guarantee: Google Sign-In never authenticates unrelated third-party services. Every integration requires its own official consent flow, and destructive or outbound actions always require explicit operator confirmation.

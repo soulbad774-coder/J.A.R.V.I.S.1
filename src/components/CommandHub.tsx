@@ -303,8 +303,8 @@ export const CommandHub: React.FC<CommandHubProps> = ({
                     ? 'Awake ("Yes, sir.") — speak your command hands-free now. Will return to standby automatically.'
                     : 'Standby listening active for "Hey Jarvis" while this tab is open. Minimized/lock-screen operation requires the Native Android 15 APK foreground service.'
                   : !wakeSupported
-                  ? 'Browser lacks continuous SpeechRecognition and cannot hold background mic access. Install the Native Android 15 APK foreground service (android-native/JarvisWakeWordService.kt) for real hands-free & lock-screen wake detection.'
-                  : 'Enable "Hey Jarvis" for hands-free standby while this tab is open. Minimized or lock-screen background listening requires the Native Android 15 APK foreground service.'}
+                  ? 'Browser lacks continuous SpeechRecognition and cannot hold background mic access. Install the J.A.R.V.I.S. Android APK for native Android 15 foreground-service wake detection.'
+                  : 'Enable "Hey Jarvis" for hands-free standby while this tab is open. Minimized or lock-screen background listening is handled by the Android 15 foreground service in the APK.'}
               </p>
             </div>
           </div>
@@ -328,7 +328,7 @@ export const CommandHub: React.FC<CommandHubProps> = ({
               {serverHealthy === true
                 ? 'Core Online'
                 : serverHealthy === false
-                ? 'Core Degraded'
+                ? 'Local Mode'
                 : 'Checking Core'}
             </div>
           </div>

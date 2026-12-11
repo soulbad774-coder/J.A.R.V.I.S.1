@@ -11,8 +11,8 @@ android {
         applicationId = "com.jarvis.os"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         // Loads the bundled local J.A.R.V.I.S. web app via AndroidX WebViewAssetLoader (no remote/preview URL 404s)
         buildConfigField(

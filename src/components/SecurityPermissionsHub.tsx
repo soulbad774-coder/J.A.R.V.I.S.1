@@ -116,7 +116,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
             Security Center & Transparent Permission Onboarding
           </h2>
           <p className="text-xs text-slate-400">
-            Zero hardcoded secrets, server-side AI credentials, hardware kill switches, and honest browser vs. Android permission boundaries.
+            Zero hardcoded keys, zero API-key prompts, hardware kill switches, and honest browser vs. Android permission boundaries.
           </p>
         </div>
 
@@ -360,7 +360,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
               J.A.R.V.I.S. explains why every permission is needed and its privacy impact before requesting access. Permissions are never silently assumed or bypassed.
             </p>
             <p className="text-sky-300/90">
-              Android 15 Background "Hey Jarvis" Architecture: Web browsers pause microphone access when minimized or screen-locked. Native Android foreground microphone service source files (<code className="font-mono text-sky-200">android-native/AndroidManifest.xml</code>, <code className="font-mono text-sky-200">android-native/JarvisWakeWordService.kt</code>, <code className="font-mono text-sky-200">android-native/JarvisWebBridge.kt</code>) are included and wire directly into <code className="font-mono text-sky-200">window.JarvisAndroidBridge</code> once compiled into an Android APK.
+              Android 15 Background &ldquo;Hey Jarvis&rdquo; Architecture: Web browsers pause microphone access when minimized or screen-locked. Inside the J.A.R.V.I.S. Android APK, the built-in Android 15 foreground microphone service, native File Picker, Android TTS, and SpeechRecognizer connect directly through <code className="font-mono text-sky-200">window.JarvisAndroidBridge</code>.
             </p>
           </div>
 

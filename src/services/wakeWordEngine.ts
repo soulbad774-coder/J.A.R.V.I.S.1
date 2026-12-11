@@ -140,7 +140,7 @@ export class WakeWordEngine {
       backgroundCapable: false,
       detail: speechSupported
         ? 'Ready. Enable "Hey Jarvis" to initialize hands-free standby monitoring.'
-        : 'This browser lacks continuous Web Speech API. Package the Native Android 15 foreground service (android-native/JarvisWakeWordService.kt) for real hands-free & background wake detection.',
+        : 'This browser lacks continuous Web Speech API. Use the J.A.R.V.I.S. Android APK for built-in Android 15 foreground-service wake detection.',
     };
   }
 
@@ -171,7 +171,7 @@ export class WakeWordEngine {
         speechApiSupported: false,
         lastError: 'Web SpeechRecognition API is unavailable in this browser.',
         detail:
-          'Browser cannot run continuous wake-word detection. Use Chrome/Edge for foreground wake mode or install the Native Android APK foreground service (android-native/JarvisWakeWordService.kt) for background wake detection.',
+          'Browser cannot run continuous wake-word detection. Use Chrome/Edge for foreground wake mode or install the J.A.R.V.I.S. Android APK for built-in foreground-service background wake detection.',
       });
       return false;
     }

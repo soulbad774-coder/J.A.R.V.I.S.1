@@ -85,7 +85,7 @@ function sanitizeJarvisOutput(text: string): string {
 function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
   if (!process.env.GEMINI_API_KEY) {
-    return 'J.A.R.V.I.S. core intelligence runtime key is not configured in the server environment.';
+    return 'Cloud AI engine is not currently connected. Built-in local commands, device speech, tasks, files, and routines remain active.';
   }
   const cleaned = sanitizeJarvisOutput(raw)
     .replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED]')
@@ -425,7 +425,7 @@ app.get('/api/oauth/:provider/url', (req: Request, res: Response) => {
   const clientSecret = process.env[cfg.clientSecretEnv];
   if (!clientId || !clientSecret) {
     res.status(400).json({
-      error: `${cfg.name} OAuth is not configured yet. Add ${cfg.clientIdEnv} and ${cfg.clientSecretEnv} in Settings > Secrets, and register callback URL ${getRedirectUri('/auth/callback')}.`,
+      error: `${cfg.name} official OAuth sign-in is not provisioned on this host yet (Setup Required).`,
     });
     return;
   }
@@ -1310,7 +1310,9 @@ app.post('/api/vision/analyze', async (req: Request, res: Response) => {
 app.post('/api/agents/run', async (req: Request, res: Response) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({ error: 'J.A.R.V.I.S. engineering agents require server runtime credentials.' });
+      res.status(503).json({
+        error: 'Cloud AI engineering assistance is unavailable in this environment. Local code editing, backups, and JavaScript execution remain active.',
+      });
       return;
     }
 

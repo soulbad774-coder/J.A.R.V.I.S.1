@@ -197,6 +197,7 @@ export default function App() {
   const wakeWasActiveBeforeLiveRef = useRef(false);
   const activeLanguageRef = useRef<DetectedLanguage>(LANGUAGE_PROFILES.en);
   const voiceSettingsRef = useRef(voiceSettings);
+  const serverHealthyRef = useRef<boolean | null>(serverHealthy);
   const lastAssistantReplyRef = useRef(messages[0].text);
   const liveOutputBufferRef = useRef('');
   const handleSendCommandRef = useRef<
@@ -206,6 +207,10 @@ export default function App() {
   useEffect(() => {
     voiceSettingsRef.current = voiceSettings;
   }, [voiceSettings]);
+
+  useEffect(() => {
+    serverHealthyRef.current = serverHealthy;
+  }, [serverHealthy]);
 
   useEffect(() => {
     activeLanguageRef.current = activeLanguage;
@@ -351,7 +356,8 @@ export default function App() {
                 : cur
             );
           },
-          lang
+          lang,
+          serverHealthyRef.current === true
         );
       } finally {
         if (wakeActiveRef.current && !window.JarvisAndroidBridge) {
@@ -875,63 +881,73 @@ export default function App() {
       }
     }
 
-    await jarvisAudio.connectLiveVoice(voiceSettingsRef.current, {
-      onStatusChange: (status, detail) => {
-        setLiveStatusDetail(detail ?? '');
-        if (status === 'connecting') {
-          setAssistantState('THINKING');
-        } else if (status === 'connected') {
-          setLiveConnected(true);
-          setAssistantState('LISTENING');
-          appendActivity('voice', 'Live Voice Connected', detail ?? 'Streaming active', 'success');
-        } else if (status === 'error') {
-          setLiveConnected(false);
-          setAudioLevel(0);
-          setAssistantState('ERROR');
-          appendActivity('voice', 'Live Voice Error', detail ?? 'Stream failed', 'error');
-        } else {
-          setLiveConnected(false);
-          setAudioLevel(0);
-          setAssistantState((cur) => (cur === 'SLEEPING' ? 'SLEEPING' : 'IDLE'));
-        }
-      },
-      onInputLevel: (rms) => {
-        setAudioLevel(Math.min(1, rms * 4.5));
-      },
-      onOutputLevel: (rms) => {
-        setAudioLevel(Math.min(1, rms * 3.8));
-      },
-      onInputTranscript: (text) => {
-        const cleaned = text.trim();
-        if (cleaned) {
-          const detected = detectLanguage(cleaned);
-          if (detected.code !== 'unclear') {
-            setActiveLanguage(detected);
+    await jarvisAudio.connectLiveVoice(
+      voiceSettingsRef.current,
+      {
+        onStatusChange: (status, detail) => {
+          setLiveStatusDetail(detail ?? '');
+          if (status === 'connecting') {
+            setAssistantState('THINKING');
+          } else if (status === 'connected') {
+            setLiveConnected(true);
+            setAssistantState('LISTENING');
+            appendActivity('voice', 'Live Voice Connected', detail ?? 'Streaming active', 'success');
+          } else if (status === 'error') {
+            setLiveConnected(false);
+            setAudioLevel(0);
+            setAssistantState('ERROR');
+            appendActivity('voice', 'Live Voice Error', detail ?? 'Stream failed', 'error');
+          } else {
+            setLiveConnected(false);
+            setAudioLevel(0);
+            setAssistantState((cur) => (cur === 'SLEEPING' ? 'SLEEPING' : 'IDLE'));
           }
-          pushMessage({ role: 'user', text: cleaned, source: 'voice' });
-        }
+        },
+        onInputLevel: (rms) => {
+          setAudioLevel(Math.min(1, rms * 4.5));
+        },
+        onOutputLevel: (rms) => {
+          setAudioLevel(Math.min(1, rms * 3.8));
+        },
+        onInputTranscript: (text) => {
+          const cleaned = text.trim();
+          if (cleaned) {
+            const detected = detectLanguage(cleaned);
+            if (detected.code !== 'unclear') {
+              setActiveLanguage(detected);
+            }
+            pushMessage({ role: 'user', text: cleaned, source: 'voice' });
+          }
+        },
+        onOutputTranscript: (text) => {
+          liveOutputBufferRef.current += text;
+        },
+        onSpeakingChange: (speaking) => {
+          setAssistantState((cur) =>
+            speaking ? 'SPEAKING' : cur === 'SPEAKING' ? 'LISTENING' : cur
+          );
+        },
+        onInterrupted: () => {
+          setAssistantState('LISTENING');
+          appendActivity('voice', 'Speech Interrupted', 'Operator interrupted live response', 'info');
+        },
+        onTurnComplete: () => {
+          const spoken = liveOutputBufferRef.current.trim();
+          liveOutputBufferRef.current = '';
+          if (spoken) {
+            pushMessage({ role: 'assistant', text: spoken, source: 'voice' });
+          }
+        },
       },
-      onOutputTranscript: (text) => {
-        liveOutputBufferRef.current += text;
-      },
-      onSpeakingChange: (speaking) => {
-        setAssistantState((cur) =>
-          speaking ? 'SPEAKING' : cur === 'SPEAKING' ? 'LISTENING' : cur
-        );
-      },
-      onInterrupted: () => {
-        setAssistantState('LISTENING');
-        appendActivity('voice', 'Speech Interrupted', 'Operator interrupted live response', 'info');
-      },
-      onTurnComplete: () => {
-        const spoken = liveOutputBufferRef.current.trim();
-        liveOutputBufferRef.current = '';
-        if (spoken) {
-          pushMessage({ role: 'assistant', text: spoken, source: 'voice' });
-        }
-      },
-    });
-  }, [appendActivity, liveConnected, pushMessage, security.microphoneAllowed]);
+      {
+        useServerStream: serverHealthy === true,
+        languageBcp47: activeLanguageRef.current.bcp47,
+        onLocalCommand: (spoken) => {
+          void handleSendCommandRef.current(spoken, 'voice');
+        },
+      }
+    );
+  }, [appendActivity, liveConnected, pushMessage, security.microphoneAllowed, serverHealthy]);
 
   const handleRunRoutine = useCallback(
     (routine: RoutineItem) => {
@@ -1110,10 +1126,111 @@ export default function App() {
         return;
       }
 
-      if (parsed.type === 'time_check' && parsed.localResponse) {
+      if (
+        (parsed.type === 'time_check' || parsed.type === 'date_check' || parsed.type === 'greeting') &&
+        parsed.localResponse
+      ) {
         incrementLocalCommandCount();
         pushMessage({ role: 'assistant', text: parsed.localResponse, source: 'local' });
         void speakIfDesired(parsed.localResponse, source === 'voice', parsed.detectedLanguage, false);
+        return;
+      }
+
+      if (parsed.type === 'create_task' && parsed.taskTitle) {
+        incrementLocalCommandCount();
+        const title = parsed.taskTitle;
+        const checkpoints = [
+          { id: `cp-${Date.now()}-1`, label: 'Review scope & requirements', completed: false },
+          { id: `cp-${Date.now()}-2`, label: 'Execute primary objective', completed: false },
+          { id: `cp-${Date.now()}-3`, label: 'Verify final outcome', completed: false },
+        ];
+        const createdTask: TaskItem = {
+          id: `task-${Date.now()}`,
+          title,
+          description: 'Created locally via J.A.R.V.I.S. command.',
+          priority: 'medium',
+          status: 'queued',
+          progress: computeTaskProgress(checkpoints),
+          checkpoints,
+          logs: [`[${nowClock()}] Created locally without external API dependency.`],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+        handleUpdateTasks([createdTask, ...tasks]);
+        const reply = parsed.localResponse ?? `Task "${title}" added to Task Manager, sir.`;
+        pushMessage({
+          role: 'assistant',
+          text: reply,
+          source: 'local',
+          tools: [{ name: 'create_task', args: { title }, status: 'executed', summary: `Created local task "${title}"` }],
+        });
+        appendActivity('tool', 'Task Created Locally', title, 'success');
+        void speakIfDesired(reply, source === 'voice', parsed.detectedLanguage, false);
+        return;
+      }
+
+      if (parsed.type === 'device_status') {
+        incrementLocalCommandCount();
+        const batText =
+          deviceEnv.batterySupported && deviceEnv.batteryLevel !== null
+            ? `${deviceEnv.batteryLevel}% (${deviceEnv.batteryCharging ? 'charging' : 'on battery'})`
+            : 'not exposed by this browser';
+        const netText = deviceEnv.online ? 'Online' : 'Offline';
+        const activeCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
+        const reply =
+          parsed.detectedLanguage.code === 'hi'
+            ? `सर, डिवाइस ${deviceEnv.userAgentSummary} है, नेटवर्क ${netText} है, बैटरी ${batText} है, और ${activeCount} सक्रिय टास्क हैं।`
+            : parsed.detectedLanguage.code === 'ur'
+            ? `سر، ڈیوائس ${deviceEnv.userAgentSummary} ہے، نیٹ ورک ${netText} ہے، بیٹری ${batText} ہے، اور ${activeCount} فعال ٹاسکس ہیں۔`
+            : parsed.detectedLanguage.code === 'hinglish'
+            ? `Sir, device ${deviceEnv.userAgentSummary} hai, network ${netText}, battery ${batText}, aur ${activeCount} active tasks hain.`
+            : `Device: ${deviceEnv.userAgentSummary}. Network: ${netText}. Battery: ${batText}. Active tasks: ${activeCount}.`;
+        pushMessage({ role: 'assistant', text: reply, source: 'local' });
+        void speakIfDesired(reply, source === 'voice', parsed.detectedLanguage, false);
+        return;
+      }
+
+      if (parsed.type === 'flashlight' && typeof parsed.flashlightOn === 'boolean') {
+        incrementLocalCommandCount();
+        let reply: string;
+        if (window.JarvisAndroidBridge?.toggleFlashlight) {
+          const ok = window.JarvisAndroidBridge.toggleFlashlight(parsed.flashlightOn);
+          reply = ok
+            ? `Flashlight turned ${parsed.flashlightOn ? 'ON' : 'OFF'}, sir.`
+            : 'Unable to access the device flashlight hardware on this phone, sir.';
+          appendActivity('tool', 'Flashlight Control', reply, ok ? 'success' : 'blocked');
+        } else {
+          reply =
+            'Hardware flashlight control requires the installed J.A.R.V.I.S. Android APK; web browsers cannot toggle device torch hardware.';
+        }
+        pushMessage({ role: 'assistant', text: reply, source: 'local' });
+        void speakIfDesired(reply, source === 'voice', parsed.detectedLanguage, false);
+        return;
+      }
+
+      if (parsed.type === 'integration_status') {
+        incrementLocalCommandCount();
+        const q = parsed.integrationQuery || 'integrations';
+        const hasGoogle = googleAccounts.length > 0;
+        let reply: string;
+        if (q.includes('gmail') || q.includes('drive') || q.includes('google')) {
+          reply = hasGoogle
+            ? `Google Workspace is connected with ${googleAccounts.length} account(s): ${googleAccounts
+                .map((a) => a.email)
+                .join(', ')}.`
+            : 'Gmail and Google Workspace are currently NOT connected. Open Marketplace and tap "Continue with Google" to authorize your Google account via official Google Sign-In.';
+        } else if (q.includes('github')) {
+          const ghAccounts = (oauthOverview?.accounts ?? []).filter((a) => a.providerId === 'github');
+          reply =
+            ghAccounts.length > 0
+              ? `GitHub is connected as ${ghAccounts.map((a) => a.handle).join(', ')}.`
+              : 'GitHub is currently Setup Required (not connected in this standalone build). J.A.R.V.I.S. never asks for personal access tokens.';
+        } else {
+          const thirdPartyCount = oauthOverview?.accounts?.length ?? 0;
+          reply = `Local Core is Active. Connected Google accounts: ${googleAccounts.length}. Connected third-party OAuth accounts: ${thirdPartyCount}. Open Marketplace to manage connections.`;
+        }
+        pushMessage({ role: 'assistant', text: reply, source: 'local' });
+        void speakIfDesired(reply, source === 'voice', parsed.detectedLanguage, false);
         return;
       }
 
@@ -1126,7 +1243,24 @@ export default function App() {
         return;
       }
 
-      // 2. Dispatch to J.A.R.V.I.S. AI Intelligence Engine
+      // Honest standalone offline limitation notice (zero API-key requests, zero fake AI responses)
+      if (serverHealthy === false) {
+        incrementLocalCommandCount();
+        const honestNotice =
+          parsed.detectedLanguage.code === 'hi'
+            ? 'सर, J.A.R.V.I.S. अभी स्टैंडअलोन ऑफ़लाइन APK मोड में चल रहा है — इस समय कोई क्लाउड AI सर्वर जुड़ा नहीं है। समय, तारीख, टास्क बनाना, डिवाइस स्टेटस, नेविगेशन, फ़ाइल मैनेजर, कोडिंग वर्कस्पेस, और Android वॉइस/वेक-वर्ड बिना किसी API key के पूरी तरह काम कर रहे हैं।'
+            : parsed.detectedLanguage.code === 'ur'
+            ? 'سر، J.A.R.V.I.S. اس وقت سٹینڈ الون آف لائن APK موڈ میں چل رہا ہے — فی الحال کوئی کلاؤڈ AI سرور منسلک نہیں ہے۔ وقت، تاریخ، ٹاسک بنانا، ڈیوائس سٹیٹس، نیویگیشن، فائل مینیجر، کوڈنگ ورک سپیس، اور اینڈرائیڈ وائس بغیر کسی API key کے مکمل طور پر فعال ہیں۔'
+            : parsed.detectedLanguage.code === 'hinglish'
+            ? 'Sir, J.A.R.V.I.S. abhi standalone offline APK mode mein chal raha hai — koi cloud AI backend connected nahi hai. Time, date, task creation, device status, flashlight, navigation, File Manager, Dev Studio, aur Android speech/wake-word bina kisi API key ke kaam kar rahe hain.'
+            : 'J.A.R.V.I.S. is running in standalone offline mode with no cloud AI server connected. Open-ended cloud AI answers are unavailable here (no API key is required or requested). Built-in local commands — time, date, task creation, device & battery status, flashlight, navigation, File Manager, Dev Studio, Routines, and Android voice/wake-word — are active now.';
+        pushMessage({ role: 'assistant', text: honestNotice, source: 'local' });
+        setAssistantState(liveConnected || wakeActiveRef.current ? 'LISTENING' : 'IDLE');
+        void speakIfDesired(honestNotice, source === 'voice', parsed.detectedLanguage, false);
+        return;
+      }
+
+      // 2. Dispatch to J.A.R.V.I.S. AI Intelligence Engine (only when connected to authorized backend)
       setAssistantState('THINKING');
       setLiveStatusDetail('Processing request via J.A.R.V.I.S. Core...');
       if (wakeActiveRef.current && !window.JarvisAndroidBridge) {
@@ -1382,6 +1516,7 @@ export default function App() {
     [
       appendActivity,
       buildConnectedServicesContext,
+      deviceEnv,
       googleAccounts,
       handleRunRoutine,
       handleStopSpeaking,
@@ -1398,6 +1533,7 @@ export default function App() {
       runVerifiedExternalAction,
       security.memoryEnabled,
       security.privacyMode,
+      serverHealthy,
       speakIfDesired,
       stopWakeWord,
       tasks,

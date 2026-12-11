@@ -11,6 +11,12 @@ export type LocalVoiceCommandType =
   | 'repeat_that'
   | 'navigate'
   | 'time_check'
+  | 'date_check'
+  | 'create_task'
+  | 'device_status'
+  | 'flashlight'
+  | 'integration_status'
+  | 'greeting'
   | 'unclear'
   | 'none';
 
@@ -19,6 +25,9 @@ export interface ParsedVoiceCommand {
   remainingPrompt: string;
   detectedLanguage: DetectedLanguage;
   targetModule?: ModuleId;
+  taskTitle?: string;
+  flashlightOn?: boolean;
+  integrationQuery?: string;
   localResponse?: string;
 }
 
@@ -196,11 +205,11 @@ export function parseVoiceCommand(rawInput: string): ParsedVoiceCommand {
   // Fast local navigation commands
   const navMap: Array<{ regex: RegExp; module: ModuleId; label: string }> = [
     { regex: /^open\s+(?:voice\s+studio|voice\s+settings)$/i, module: 'voice', label: 'Voice Studio' },
-    { regex: /^open\s+(?:app\s+marketplace|marketplace|plugins)$/i, module: 'marketplace', label: 'App Marketplace' },
+    { regex: /^open\s+(?:app\s+marketplace|marketplace|plugins|apps)$/i, module: 'marketplace', label: 'App Marketplace' },
     { regex: /^open\s+(?:file\s+manager|files|vision)$/i, module: 'files', label: 'Files & Vision' },
     { regex: /^open\s+(?:coding\s+workspace|dev\s+studio|developer\s+workspace|tasks)$/i, module: 'studio', label: 'Dev Studio & Tasks' },
     { regex: /^open\s+(?:routines|automations|memory)$/i, module: 'routines', label: 'Routines & Memory' },
-    { regex: /^open\s+(?:security|security\s+center|permissions)$/i, module: 'security', label: 'Security Center' },
+    { regex: /^open\s+(?:security|security\s+center|permissions|settings)$/i, module: 'security', label: 'Security Center' },
     { regex: /^open\s+(?:dashboard|command\s+hub|home)$/i, module: 'command', label: 'Command Hub' },
   ];
 
@@ -236,6 +245,120 @@ export function parseVoiceCommand(rawInput: string): ParsedVoiceCommand {
         hi: `सर, अभी स्थानीय समय ${now} है।`,
         ur: `سر، اس وقت مقامی وقت ${now} ہے۔`,
         hinglish: `Sir, abhi local time ${now} ho raha hai.`,
+      }),
+    };
+  }
+
+  // Fast local date query in English, Hindi, Hinglish, Urdu
+  if (
+    /^(?:what(?:'s| is) (?:today'?s )?date|today'?s date|aaj ki tarikh kya hai|aaj date kya hai)[?.\s]*$/i.test(
+      stripped
+    ) ||
+    /^(?:आज\s+की\s+तारीख\s+क्या\s+है|आज\s+क्या\s+तारीख\s+है)[?।.\s]*$/i.test(stripped) ||
+    /^(?:آج\s+کی\s+تاریخ\s+کیا\s+ہے|آج\s+کیا\s+تاریخ\s+ہے)[؟?۔.\s]*$/i.test(stripped)
+  ) {
+    const today = new Date().toLocaleDateString([], {
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+    });
+    return {
+      type: 'date_check',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      localResponse: localizedReply(commandLang, {
+        en: `Today is ${today}, sir.`,
+        hi: `सर, आज ${today} है।`,
+        ur: `سر، آج ${today} ہے۔`,
+        hinglish: `Sir, aaj ${today} hai.`,
+      }),
+    };
+  }
+
+  // Local Task Creation (works completely offline with zero API keys)
+  const taskMatch = stripped.match(
+    /^(?:create|add|new|make)\s+(?:a\s+)?task(?:\s+to|\s+for|\s*:)?\s+(.+)$/i
+  );
+  if (taskMatch && taskMatch[1]?.trim()) {
+    const title = taskMatch[1].trim().replace(/[.!?]+$/, '');
+    return {
+      type: 'create_task',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      taskTitle: title,
+      localResponse: localizedReply(commandLang, {
+        en: `Task "${title}" has been added to your Task Manager, sir.`,
+        hi: `जी सर, "${title}" कार्य आपके टास्क मैनेजर में जोड़ दिया गया है।`,
+        ur: `جی سر، "${title}" ٹاسک آپ کے ٹاسک مینیجر میں شامل کر دیا گیا ہے۔`,
+        hinglish: `Ji sir, "${title}" task aapke Task Manager mein add kar diya gaya hai.`,
+      }),
+    };
+  }
+
+  // Local Device & Battery Telemetry Check
+  if (
+    /^(?:check\s+)?(?:battery|battery\s+level|battery\s+status|device\s+info|device\s+status|system\s+status|battery\s+kitni\s+hai)[?.\s]*$/i.test(
+      stripped
+    ) ||
+    /^(?:बैटरी\s+कितनी\s+है|सिस्टम\s+स्टेटस)[?।.\s]*$/i.test(stripped) ||
+    /^(?:بیٹری\s+کتنی\s+ہے|سسٹم\s+سٹیٹس)[؟?۔.\s]*$/i.test(stripped)
+  ) {
+    return {
+      type: 'device_status',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+    };
+  }
+
+  // Local Android Flashlight / Torch Control
+  if (/^(?:turn\s+on|enable|start)\s+(?:the\s+)?(?:flashlight|torch)[.!?]*$/i.test(stripped)) {
+    return {
+      type: 'flashlight',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      flashlightOn: true,
+    };
+  }
+  if (/^(?:turn\s+off|disable|stop)\s+(?:the\s+)?(?:flashlight|torch)[.!?]*$/i.test(stripped)) {
+    return {
+      type: 'flashlight',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      flashlightOn: false,
+    };
+  }
+
+  // Local Integration Status Query (Gmail / Google Drive / GitHub / Marketplace)
+  const intMatch = stripped.match(
+    /^(?:check|show|what(?:'s| is))\s+(gmail|google\s+drive|drive|google|github|integrations?|marketplace)(?:\s+integration)?(?:\s+status)?[?.\s]*$/i
+  );
+  if (intMatch && intMatch[1]) {
+    return {
+      type: 'integration_status',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      integrationQuery: intMatch[1].toLowerCase(),
+    };
+  }
+
+  // Local Multilingual Greetings
+  if (
+    /^(?:hello|hi|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|kaise\s+ho|kya\s+haal\s+hai|namaste|salam|assalam\s*o?\s*alaikum)[?.\s!]*$/i.test(
+      stripped
+    ) ||
+    /^(?:नमस्ते|नमस्कार|कैसे\s+हो|आप\s+कैसे\s+हैं)[?।.\s!]*$/i.test(stripped) ||
+    /^(?:السلام\s+علیکم|سلام|کیسے\s+ہو|آپ\s+کیسے\s+ہیں)[؟?۔.\s!]*$/i.test(stripped)
+  ) {
+    return {
+      type: 'greeting',
+      remainingPrompt: '',
+      detectedLanguage: commandLang,
+      localResponse: localizedReply(commandLang, {
+        en: 'At your service, sir. All local J.A.R.V.I.S. subsystems are online and ready.',
+        hi: 'जी सर, मैं आपकी सेवा में हूँ। J.A.R.V.I.S. के सभी लोकल सिस्टम तैयार हैं।',
+        ur: 'جی سر، میں آپ کی خدمت میں حاضر ہوں۔ J.A.R.V.I.S. کے تمام لوکل سسٹمز تیار ہیں۔',
+        hinglish: 'Ji sir, main ready hoon. J.A.R.V.I.S. ke saare local subsystems online hain.',
       }),
     };
   }

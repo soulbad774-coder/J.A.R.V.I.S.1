@@ -1,0 +1,126 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #050811;
+    color: #e2e8f0;
+    color-scheme: dark;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Precision HUD scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #070b16;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #1e293b;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #38bdf8;
+}
+
+/* Arc Reactor compositor-only animations */
+@keyframes reactor-spin-cw {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes reactor-spin-ccw {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes reactor-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.985);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.02);
+  }
+}
+
+@keyframes scan-sweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.35;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translateY(100%);
+    opacity: 0;
+  }
+}
+
+.animate-reactor-cw {
+  animation: reactor-spin-cw 22s linear infinite;
+}
+
+.animate-reactor-ccw {
+  animation: reactor-spin-ccw 16s linear infinite;
+}
+
+.animate-reactor-fast-cw {
+  animation: reactor-spin-cw 4s linear infinite;
+}
+
+.animate-reactor-fast-ccw {
+  animation: reactor-spin-ccw 3s linear infinite;
+}
+
+.animate-reactor-breathe {
+  animation: reactor-breathe 3.6s ease-in-out infinite;
+}
+
+.animate-scan-sweep {
+  animation: scan-sweep 3.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reactor-cw,
+  .animate-reactor-ccw,
+  .animate-reactor-fast-cw,
+  .animate-reactor-fast-ccw,
+  .animate-reactor-breathe,
+  .animate-scan-sweep {
+    animation: none !important;
+  }
+}

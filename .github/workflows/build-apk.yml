@@ -1,0 +1,177 @@
+name: J.A.R.V.I.S. Android Debug APK Build & Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-apk:
+    name: Build J.A.R.V.I.S. Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Verify build environment (Java, Gradle, Android SDK)
+        run: |
+          set -euo pipefail
+          echo "=== Verifying Java ==="
+          java -version
+          echo "=== Verifying Gradle ==="
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew --version
+          else
+            gradle --version
+          fi
+          echo "=== Verifying Android SDK ==="
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory (ANDROID_HOME / ANDROID_SDK_ROOT) is unavailable."
+            exit 1
+          fi
+          echo "Android SDK located at: $SDK_DIR"
+          if [ -x "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          echo "=== Verifying :app module ==="
+          if [ ! -f "app/build.gradle.kts" ]; then
+            echo "::error::Expected Android application module app/build.gradle.kts not found."
+            exit 1
+          fi
+
+      - name: Build J.A.R.V.I.S. Debug APK (:app:assembleDebug)
+        id: build_apk
+        run: |
+          set -euo pipefail
+          if [ -x "./gradlew" ]; then
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          else
+            gradle :app:assembleDebug --no-daemon --stacktrace
+          fi
+
+      - name: Verify J.A.R.V.I.S. Debug APK
+        id: verify_apk
+        run: |
+          set -euo pipefail
+          APK_SOURCE="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_SOURCE" ]; then
+            echo "::error::Expected J.A.R.V.I.S. Debug APK not found at $APK_SOURCE."
+            exit 1
+          fi
+          if [[ "$APK_SOURCE" != *.apk ]]; then
+            echo "::error::Output file does not have a .apk extension."
+            exit 1
+          fi
+          APK_SIZE=$(stat -c%s "$APK_SOURCE")
+          if [ "$APK_SIZE" -le 0 ]; then
+            echo "::error::Generated APK at $APK_SOURCE is empty (0 bytes)."
+            exit 1
+          fi
+
+          APK_FILENAME="JARVIS-debug-build-${GITHUB_RUN_NUMBER}.apk"
+          mkdir -p dist-apk
+          cp "$APK_SOURCE" "dist-apk/${APK_FILENAME}"
+
+          echo "apk_path=dist-apk/${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "Verified J.A.R.V.I.S. Debug APK: dist-apk/${APK_FILENAME} (${APK_SIZE} bytes)"
+
+      - name: Upload verified APK artifact (JARVIS-Android-APK)
+        id: upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-Android-APK
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release with verified APK
+        id: publish_release
+        if: steps.upload_artifact.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_PATH: ${{ steps.verify_apk.outputs.apk_path }}
+          APK_FILENAME: ${{ steps.verify_apk.outputs.apk_filename }}
+          RELEASE_TAG: jarvis-debug-build-${{ github.run_number }}-${{ github.run_attempt }}
+          RELEASE_TITLE: "J.A.R.V.I.S. Android Debug Build #${{ github.run_number }}"
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Release tag ${RELEASE_TAG} already exists. Refusing to create a duplicate release."
+            exit 1
+          fi
+
+          NOTES_FILE=$(mktemp)
+          cat <<EOF > "$NOTES_FILE"
+          ## J.A.R.V.I.S. Android Debug Build #${GITHUB_RUN_NUMBER}
+
+          - **Application:** J.A.R.V.I.S. (\`com.jarvis.os\`)
+          - **Repository:** \`${GITHUB_REPOSITORY}\`
+          - **Build Number:** #${GITHUB_RUN_NUMBER} (Attempt ${GITHUB_RUN_ATTEMPT})
+          - **Source Commit:** \`${GITHUB_SHA}\`
+          - **Built By:** Automatic GitHub Actions workflow (\`${GITHUB_WORKFLOW}\`)
+
+          > **Testing / Debug APK Notice:** This is an unsigned debug testing build compiled without production signing credentials or embedded API secrets. It is intended for testing only, not Google Play distribution.
+
+          ### Direct APK Download & Install
+          1. Download **\`${APK_FILENAME}\`** from the **Assets** section below.
+          2. Open the downloaded \`.apk\` file on your Android device (Android 8.0+ / optimized for Android 15).
+          3. Allow installation from your browser/file manager if prompted, then grant Microphone and Notification permissions for hands-free **"Hey Jarvis"** wake-word support.
+          EOF
+
+          if ! gh release create "$RELEASE_TAG" "$APK_PATH" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$NOTES_FILE" \
+            --latest; then
+            rm -f "$NOTES_FILE"
+            echo "::error::GitHub Release creation failed. Verify Repository Settings -> Actions -> General -> Workflow permissions allows Read and write permissions."
+            exit 1
+          fi
+
+          rm -f "$NOTES_FILE"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Write workflow build & release summary
+        if: always()
+        run: |
+          {
+            echo "## J.A.R.V.I.S. Android APK Build Summary"
+            echo ""
+            echo "| Stage | Status | Details |"
+            echo "| --- | --- | --- |"
+            echo "| Debug APK Build (\`:app:assembleDebug\`) | \`${{ steps.build_apk.outcome }}\` | Module: \`:app\` (\`com.jarvis.os\`) |"
+            echo "| APK Verification | \`${{ steps.verify_apk.outcome }}\` | File: \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (${{ steps.verify_apk.outputs.apk_size || '0' }} bytes) |"
+            echo "| Actions Artifact Upload | \`${{ steps.upload_artifact.outcome }}\` | Artifact Name: \`JARVIS-Android-APK\` |"
+            if [ "${{ steps.publish_release.outputs.release_published }}" = "true" ]; then
+              echo "| GitHub Release Publishing | \`success\` | Tag: \`${{ steps.publish_release.outputs.release_tag }}\` (marked Latest) |"
+            else
+              echo "| GitHub Release Publishing | \`failed or skipped\` | APK artifact \`JARVIS-Android-APK\` was preserved for download above |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Surface release failure after preserving artifact
+        if: steps.upload_artifact.outcome == 'success' && steps.publish_release.outputs.release_published != 'true'
+        run: |
+          echo "::warning::Debug APK built and uploaded as artifact JARVIS-Android-APK, but GitHub Release publishing failed. Check the Publish GitHub Release step logs."
+          exit 1

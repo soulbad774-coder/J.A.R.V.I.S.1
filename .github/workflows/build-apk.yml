@@ -18,6 +18,35 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Configure Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build bundled J.A.R.V.I.S. web app & copy into Android assets
+        id: build_web_assets
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build
+
+          if [ ! -f "dist/index.html" ]; then
+            echo "::error::Vite build did not produce dist/index.html."
+            exit 1
+          fi
+
+          rm -rf app/src/main/assets
+          mkdir -p app/src/main/assets
+          cp -r dist/. app/src/main/assets/
+
+          JS_COUNT=$(find app/src/main/assets -type f -name "*.js" | wc -l)
+          CSS_COUNT=$(find app/src/main/assets -type f -name "*.css" | wc -l)
+          if [ ! -f "app/src/main/assets/index.html" ] || [ "$JS_COUNT" -lt 1 ] || [ "$CSS_COUNT" -lt 1 ]; then
+            echo "::error::Bundled web assets incomplete in app/src/main/assets (JS: $JS_COUNT, CSS: $CSS_COUNT)."
+            exit 1
+          fi
+          echo "Bundled web assets ready in app/src/main/assets (index.html + $JS_COUNT JS + $CSS_COUNT CSS files)."
+
       - name: Configure Java 17
         uses: actions/setup-java@v4
         with:
@@ -67,7 +96,7 @@ jobs:
             gradle :app:assembleDebug --no-daemon --stacktrace
           fi
 
-      - name: Verify J.A.R.V.I.S. Debug APK
+      - name: Verify J.A.R.V.I.S. Debug APK & bundled web assets inside APK
         id: verify_apk
         run: |
           set -euo pipefail
@@ -86,6 +115,21 @@ jobs:
             exit 1
           fi
 
+          # Verify bundled J.A.R.V.I.S. web app is actually packaged inside the APK archive
+          APK_ENTRIES=$(unzip -l "$APK_SOURCE")
+          if ! echo "$APK_ENTRIES" | grep -q "assets/index.html"; then
+            echo "::error::APK is missing assets/index.html — dashboard would fail to load."
+            exit 1
+          fi
+          if ! echo "$APK_ENTRIES" | grep -qE "assets/assets/.*\.js"; then
+            echo "::error::APK is missing bundled JavaScript under assets/assets/*.js."
+            exit 1
+          fi
+          if ! echo "$APK_ENTRIES" | grep -qE "assets/assets/.*\.css"; then
+            echo "::error::APK is missing bundled CSS under assets/assets/*.css."
+            exit 1
+          fi
+
           APK_FILENAME="JARVIS-debug-build-${GITHUB_RUN_NUMBER}.apk"
           mkdir -p dist-apk
           cp "$APK_SOURCE" "dist-apk/${APK_FILENAME}"
@@ -93,7 +137,7 @@ jobs:
           echo "apk_path=dist-apk/${APK_FILENAME}" >> "$GITHUB_OUTPUT"
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
           echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
-          echo "Verified J.A.R.V.I.S. Debug APK: dist-apk/${APK_FILENAME} (${APK_SIZE} bytes)"
+          echo "Verified J.A.R.V.I.S. Debug APK with bundled web assets: dist-apk/${APK_FILENAME} (${APK_SIZE} bytes)"
 
       - name: Upload verified APK artifact (JARVIS-Android-APK)
         id: upload_artifact
@@ -129,6 +173,7 @@ jobs:
           - **Repository:** \`${GITHUB_REPOSITORY}\`
           - **Build Number:** #${GITHUB_RUN_NUMBER} (Attempt ${GITHUB_RUN_ATTEMPT})
           - **Source Commit:** \`${GITHUB_SHA}\`
+          - **Runtime:** Bundled local web dashboard via AndroidX \`WebViewAssetLoader\` (no remote preview URL dependency)
           - **Built By:** Automatic GitHub Actions workflow (\`${GITHUB_WORKFLOW}\`)
 
           > **Testing / Debug APK Notice:** This is an unsigned debug testing build compiled without production signing credentials or embedded API secrets. It is intended for testing only, not Google Play distribution.
@@ -160,8 +205,9 @@ jobs:
             echo ""
             echo "| Stage | Status | Details |"
             echo "| --- | --- | --- |"
+            echo "| Web Bundle & Android Assets | \`${{ steps.build_web_assets.outcome }}\` | Packed into \`app/src/main/assets/\` |"
             echo "| Debug APK Build (\`:app:assembleDebug\`) | \`${{ steps.build_apk.outcome }}\` | Module: \`:app\` (\`com.jarvis.os\`) |"
-            echo "| APK Verification | \`${{ steps.verify_apk.outcome }}\` | File: \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (${{ steps.verify_apk.outputs.apk_size || '0' }} bytes) |"
+            echo "| APK & Embedded Asset Verification | \`${{ steps.verify_apk.outcome }}\` | File: \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (${{ steps.verify_apk.outputs.apk_size || '0' }} bytes) |"
             echo "| Actions Artifact Upload | \`${{ steps.upload_artifact.outcome }}\` | Artifact Name: \`JARVIS-Android-APK\` |"
             if [ "${{ steps.publish_release.outputs.release_published }}" = "true" ]; then
               echo "| GitHub Release Publishing | \`success\` | Tag: \`${{ steps.publish_release.outputs.release_tag }}\` (marked Latest) |"

@@ -14,11 +14,11 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        // Loads the hosted J.A.R.V.I.S. web interface without embedding any API keys or secrets in the APK
+        // Loads the bundled local J.A.R.V.I.S. web app via AndroidX WebViewAssetLoader (no remote/preview URL 404s)
         buildConfigField(
             "String",
-            "JARVIS_WEB_URL",
-            "\"https://ais-pre-kfnxfi4q73g54beuuducle-418970665537.asia-southeast1.run.app\""
+            "JARVIS_LOCAL_START_URL",
+            "\"https://appassets.androidplatform.net/index.html\""
         )
     }
 

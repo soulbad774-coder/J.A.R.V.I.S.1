@@ -7,29 +7,35 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewAssetLoader
 import com.jarvis.os.bridge.JarvisWebBridge
 import com.jarvis.os.service.JarvisWakeWordService
+import java.io.ByteArrayInputStream
 
 /**
  * Main full-screen Android shell for J.A.R.V.I.S.
- * Hosts the J.A.R.V.I.S. interface inside WebView, exposes window.JarvisAndroidBridge,
- * handles WebView microphone/camera permissions, and routes background "Hey Jarvis"
- * wake-word broadcasts from JarvisWakeWordService straight into the UI.
+ * Serves the complete bundled Vite web dashboard from APK assets via AndroidX WebViewAssetLoader
+ * on https://appassets.androidplatform.net/index.html (secure HTTPS context for ES modules,
+ * Web Crypto, microphone, and camera — zero remote preview 404 errors).
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var bridge: JarvisWebBridge
+    private lateinit var assetLoader: WebViewAssetLoader
     private var pendingWebPermissionRequest: PermissionRequest? = null
 
     private val wakeEventReceiver = object : BroadcastReceiver() {
@@ -47,12 +53,20 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        assetLoader = WebViewAssetLoader.Builder()
+            .setDomain(APP_ASSETS_HOST)
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
         webView = WebView(this).apply {
             setBackgroundColor(0xFF050811.toInt())
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.allowFileAccess = false
+            settings.allowContentAccess = true
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.setSupportMultipleWindows(false)
         }
@@ -60,7 +74,67 @@ class MainActivity : AppCompatActivity() {
         bridge = JarvisWebBridge(this, webView)
         webView.addJavascriptInterface(bridge, "JarvisAndroidBridge")
 
-        webView.webViewClient = object : WebViewClient() {}
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                val uri = request.url
+                if (uri.host != APP_ASSETS_HOST) {
+                    return super.shouldInterceptRequest(view, request)
+                }
+
+                val path = uri.path ?: "/"
+
+                // Handle standalone local /api/* calls cleanly with JSON instead of 404 or HTML fallback
+                if (path.startsWith("/api/")) {
+                    return handleStandaloneApiRequest(path)
+                }
+
+                // Serve bundled APK assets (index.html, JS, CSS, SVG, images)
+                val normalizedUri = if (path == "/" || path.isEmpty()) {
+                    Uri.parse(BuildConfig.JARVIS_LOCAL_START_URL)
+                } else {
+                    uri
+                }
+
+                val assetResponse = assetLoader.shouldInterceptRequest(normalizedUri)
+                if (assetResponse != null) {
+                    return assetResponse
+                }
+
+                // SPA fallback: route non-file internal paths back to bundled index.html
+                val lastSegment = path.substringAfterLast('/')
+                if (!lastSegment.contains('.')) {
+                    return try {
+                        val stream = assets.open("index.html")
+                        WebResourceResponse("text/html", "UTF-8", 200, "OK", emptyMap(), stream)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val host = request.url.host.orEmpty()
+                if (host == APP_ASSETS_HOST) {
+                    return false
+                }
+                // Open external documentation / OAuth console links in system browser
+                return try {
+                    startActivity(Intent(Intent.ACTION_VIEW, request.url))
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
         webView.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
                 if (request == null) return
@@ -100,7 +174,40 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(webView)
         registerWakeReceiver()
-        webView.loadUrl(BuildConfig.JARVIS_WEB_URL)
+        webView.loadUrl(BuildConfig.JARVIS_LOCAL_START_URL)
+    }
+
+    private fun handleStandaloneApiRequest(path: String): WebResourceResponse {
+        val (statusCode, reason, jsonBody) = when (path) {
+            "/api/health" -> Triple(
+                200,
+                "OK",
+                """{"ok":true,"intelligenceReady":false,"mode":"android-standalone"}"""
+            )
+            "/api/oauth/providers" -> Triple(
+                200,
+                "OK",
+                """{"callbackUrl":"https://appassets.androidplatform.net/auth/callback","providers":[],"accounts":[]}"""
+            )
+            "/api/voice/voices" -> Triple(
+                200,
+                "OK",
+                """{"voices":[],"catalogCount":0,"dynamicLiveSwitchNote":"Using built-in device speech synthesis presets in standalone Android APK mode."}"""
+            )
+            else -> Triple(
+                503,
+                "Service Unavailable",
+                """{"error":"J.A.R.V.I.S. is running in standalone offline APK mode. Local voice commands, wake-word detection, tasks, routines, files, and Dev Studio are active."}"""
+            )
+        }
+        return WebResourceResponse(
+            "application/json",
+            "UTF-8",
+            statusCode,
+            reason,
+            mapOf("Cache-Control" to "no-store"),
+            ByteArrayInputStream(jsonBody.toByteArray(Charsets.UTF_8))
+        )
     }
 
     private fun registerWakeReceiver() {
@@ -156,6 +263,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val APP_ASSETS_HOST = "appassets.androidplatform.net"
         private const val REQUEST_WEB_MEDIA_PERMS = 9002
     }
 }

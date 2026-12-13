@@ -9,10 +9,12 @@ import {
   computeRmsLevel,
 } from './audioPcm';
 import { parseVoiceCommand } from './voiceCommands';
-import { detectLanguage } from './languageDetect';
+import { detectLanguage, detectExplicitLanguageRequest, LANGUAGE_PROFILES } from './languageDetect';
 import { searchMarketplaceServices, searchPluginsByTask } from '../data/marketplaceCatalog';
 import { getNativeWakeServiceStatus } from './androidBridge';
 import { matchWakePhrase } from './wakeWordMatcher';
+import { normalizeServerUrl, resolveApiUrl, resolveLiveWsUrl } from './serverConfig';
+import { extractAutoMemories, mergeLearnedMemories } from './memoryLearner';
 
 test('wakeWordMatcher: detects exact "Hey Jarvis", inline commands, phonetic STT variants, Hindi/Urdu, and rejects false triggers', () => {
   const exact = matchWakePhrase('Hey Jarvis');
@@ -200,3 +202,84 @@ test('marketplaceCatalog: never reports external OAuth services as falsely conne
   assert.equal(activeWithGithub.length, 1);
   assert.equal(activeWithGithub[0].id, 'github');
 });
+
+test('serverConfig: normalizes valid URLs, strips trailing /api paths, rejects invalid/unsafe URLs, and builds API + WS endpoints', () => {
+  const clean = normalizeServerUrl('https://jarvis.example.com/api/health/');
+  assert.equal(clean.ok, true);
+  if (clean.ok) assert.equal(clean.url, 'https://jarvis.example.com');
+
+  const autoHttps = normalizeServerUrl('my-jarvis.run.app');
+  assert.equal(autoHttps.ok, true);
+  if (autoHttps.ok) assert.equal(autoHttps.url, 'https://my-jarvis.run.app');
+
+  const localHttp = normalizeServerUrl('192.168.1.42:3000');
+  assert.equal(localHttp.ok, true);
+  if (localHttp.ok) assert.equal(localHttp.url, 'http://192.168.1.42:3000');
+
+  const empty = normalizeServerUrl('');
+  assert.equal(empty.ok, true);
+  if (empty.ok) assert.equal(empty.url, '');
+
+  const badProto = normalizeServerUrl('javascript:alert(1)');
+  assert.equal(badProto.ok, false);
+
+  const creds = normalizeServerUrl('https://user:pass@example.com');
+  assert.equal(creds.ok, false);
+
+  assert.equal(resolveApiUrl('/api/chat', 'https://jarvis.example.com/'), 'https://jarvis.example.com/api/chat');
+  assert.equal(
+    resolveLiveWsUrl('Charon', 'male', 'https://jarvis.example.com'),
+    'wss://jarvis.example.com/ws/live?voice=Charon&persona=male'
+  );
+  assert.equal(
+    resolveLiveWsUrl('Charon', 'male', 'http://192.168.1.42:3000'),
+    'ws://192.168.1.42:3000/ws/live?voice=Charon&persona=male'
+  );
+});
+
+test('languageDetect & voiceCommands: detects Kashmiri (Koshur), handles language switching, vocabulary learning, and surroundings camera requests', () => {
+  assert.equal(detectLanguage('تُہؠ چِھو وارَے؟ کٲشُر زبان').code, 'ks');
+  assert.equal(detectLanguage('Tohi chhiv warai? Koshur bol').code, 'ks');
+  assert.equal(detectExplicitLanguageRequest('Speak in Kashmiri please')?.code, 'ks');
+  assert.equal(detectExplicitLanguageRequest('Kashmiri mein baat karo')?.code, 'ks');
+
+  const sw = parseVoiceCommand('Speak in Kashmiri');
+  assert.equal(sw.type, 'switch_language');
+  assert.equal(sw.targetLanguage?.code, 'ks');
+  assert.ok(sw.localResponse?.toLowerCase().includes('koshur'));
+
+  const learn = parseVoiceCommand('Learn Kashmiri: Poz means true');
+  assert.equal(learn.type, 'learn_kashmiri');
+  assert.equal(learn.kashmiriTerm, 'Poz');
+  assert.equal(learn.kashmiriMeaning, 'true');
+
+  const ksTime = parseVoiceCommand('What time is it?', LANGUAGE_PROFILES.ks);
+  assert.equal(ksTime.type, 'time_check');
+  assert.equal(ksTime.detectedLanguage.code, 'ks');
+  assert.ok(ksTime.localResponse?.includes('waqt'));
+
+  const cam = parseVoiceCommand('Look around and tell me what you see');
+  assert.equal(cam.type, 'view_surroundings');
+  assert.ok(cam.surroundingsPrompt && cam.surroundingsPrompt.length > 5);
+
+  const ksCam = parseVoiceCommand('Wuchh kya chhu');
+  assert.equal(ksCam.type, 'view_surroundings');
+});
+
+test('memoryLearner: automatically extracts name, Kashmiri vocabulary, preferences, and daily routines without duplicates', () => {
+  const c1 = extractAutoMemories('My name is Aadil and every morning at 7 AM I drink kahwa.');
+  assert.ok(c1.some((c) => c.title === 'User Name' && c.content.includes('Aadil')));
+  assert.ok(c1.some((c) => c.project === 'Daily Routines' && c.content.includes('every morning')));
+
+  const c2 = extractAutoMemories('Learn Kashmiri: Waria means very good');
+  assert.ok(c2.some((c) => c.title === 'Kashmiri: Waria' && c.project === 'Kashmiri Vocabulary'));
+
+  const merged1 = mergeLearnedMemories([], [...c1, ...c2]);
+  assert.equal(merged1.next.length, 3);
+
+  // Re-merging identical facts must not duplicate
+  const merged2 = mergeLearnedMemories(merged1.next, [...c1, ...c2]);
+  assert.equal(merged2.next.length, 3);
+  assert.equal(merged2.added.length, 0);
+});
+

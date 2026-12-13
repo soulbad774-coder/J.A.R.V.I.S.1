@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { TaskItem, WorkspaceFile } from '../types/jarvis';
 import { computeTaskProgress } from '../services/storage';
+import { fetchApiJson } from '../utils/serverConfig';
 
 interface DevStudioHubProps {
   workspaceFiles: WorkspaceFile[];
@@ -167,7 +168,11 @@ export const DevStudioHub: React.FC<DevStudioHubProps> = ({
     setAgentOutput(null);
 
     try {
-      const res = await fetch('/api/agents/run', {
+      const res = await fetchApiJson<{
+        output?: string;
+        error?: string;
+        usage?: { promptTokens?: number; outputTokens?: number };
+      }>('/api/agents/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -180,15 +185,16 @@ export const DevStudioHub: React.FC<DevStudioHubProps> = ({
             content: f.content,
           })),
         }),
+        timeoutMs: 30000,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAgentError(data.error ?? 'Agent run failed.');
-        onLogActivity('Agent Error', `${selectedAgent}: ${data.error ?? 'failed'}`, 'error');
+      if (!res.ok || !res.data?.output) {
+        const errMsg = res.error ?? 'Agent run failed.';
+        setAgentError(errMsg);
+        onLogActivity('Agent Error', `${selectedAgent}: ${errMsg}`, 'error');
       } else {
-        setAgentOutput(data.output);
-        if (data.usage) {
-          onRecordUsage(data.usage.promptTokens ?? 0, data.usage.outputTokens ?? 0);
+        setAgentOutput(res.data.output);
+        if (res.data.usage) {
+          onRecordUsage(res.data.usage.promptTokens ?? 0, res.data.usage.outputTokens ?? 0);
         }
         onLogActivity('Agent Completed', `${selectedAgent} processed directive`, 'success');
       }

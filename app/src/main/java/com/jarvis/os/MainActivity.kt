@@ -11,7 +11,9 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -91,15 +93,18 @@ class MainActivity : AppCompatActivity() {
 
         webView = WebView(this).apply {
             setBackgroundColor(0xFF050811.toInt())
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.allowFileAccess = false
             settings.allowContentAccess = true
             settings.javaScriptCanOpenWindowsAutomatically = true
             settings.setSupportMultipleWindows(false)
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
         }
 
         bridge = JarvisWebBridge(this, webView)
@@ -110,42 +115,55 @@ class MainActivity : AppCompatActivity() {
                 view: WebView,
                 request: WebResourceRequest
             ): WebResourceResponse? {
-                val uri = request.url
-                if (uri.host != APP_ASSETS_HOST) {
-                    return super.shouldInterceptRequest(view, request)
-                }
+                return try {
+                    val uri = request.url
+                    if (uri.host != APP_ASSETS_HOST) {
+                        return super.shouldInterceptRequest(view, request)
+                    }
 
-                val path = uri.path ?: "/"
+                    val path = uri.path ?: "/"
 
-                // Handle standalone local /api/* calls cleanly with JSON instead of 404 or HTML fallback
-                if (path.startsWith("/api/")) {
-                    return handleStandaloneApiRequest(path)
-                }
+                    // Handle standalone local /api/* calls cleanly with JSON instead of 404 or HTML fallback
+                    if (path.startsWith("/api/")) {
+                        return handleStandaloneApiRequest(path)
+                    }
 
-                // Serve bundled APK assets (index.html, JS, CSS, SVG, images)
-                val normalizedUri = if (path == "/" || path.isEmpty()) {
-                    Uri.parse(BuildConfig.JARVIS_LOCAL_START_URL)
-                } else {
-                    uri
-                }
+                    // Serve bundled APK assets (index.html, JS, CSS, SVG, images)
+                    val normalizedUri = if (path == "/" || path.isEmpty()) {
+                        Uri.parse(BuildConfig.JARVIS_LOCAL_START_URL)
+                    } else {
+                        uri
+                    }
 
-                val assetResponse = assetLoader.shouldInterceptRequest(normalizedUri)
-                if (assetResponse != null) {
-                    return assetResponse
-                }
+                    val assetResponse = assetLoader.shouldInterceptRequest(normalizedUri)
+                    if (assetResponse != null) {
+                        return assetResponse
+                    }
 
-                // SPA fallback: route non-file internal paths back to bundled index.html
-                val lastSegment = path.substringAfterLast('/')
-                if (!lastSegment.contains('.')) {
-                    return try {
+                    // SPA fallback: route non-file internal paths back to bundled index.html
+                    val lastSegment = path.substringAfterLast('/')
+                    if (!lastSegment.contains('.')) {
                         val stream = assets.open("index.html")
-                        WebResourceResponse("text/html", "UTF-8", 200, "OK", emptyMap(), stream)
-                    } catch (_: Exception) {
-                        null
+                        return WebResourceResponse("text/html", "UTF-8", 200, "OK", emptyMap(), stream)
+                    }
+
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                // Recover gracefully if Android reclaims or crashes the WebView renderer process
+                runOnUiThread {
+                    if (!isFinishing && !isDestroyed) {
+                        recreate()
                     }
                 }
-
-                return null
+                return true
             }
 
             override fun shouldOverrideUrlLoading(

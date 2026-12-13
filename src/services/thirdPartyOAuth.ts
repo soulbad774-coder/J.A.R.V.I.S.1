@@ -1,3 +1,5 @@
+import { getTrustedServerOrigins, resolveApiUrl } from '../utils/serverConfig';
+
 export interface ThirdPartyProviderInfo {
   id: string;
   name: string;
@@ -27,24 +29,34 @@ export interface OAuthOverviewResponse {
 }
 
 export function isTrustedOAuthOrigin(origin: string): boolean {
-  return origin === window.location.origin;
+  return getTrustedServerOrigins().includes(origin);
+}
+
+async function parseJsonSafe<T>(res: Response): Promise<T | null> {
+  try {
+    const text = await res.text();
+    return text ? (JSON.parse(text) as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchOAuthOverview(): Promise<OAuthOverviewResponse> {
-  const res = await fetch('/api/oauth/providers', { credentials: 'include' });
-  if (!res.ok) {
+  const res = await fetch(resolveApiUrl('/api/oauth/providers'), { credentials: 'include' });
+  const data = await parseJsonSafe<OAuthOverviewResponse>(res);
+  if (!res.ok || !data) {
     throw new Error('Failed to load third-party OAuth provider status.');
   }
-  return res.json();
+  return data;
 }
 
 export async function startThirdPartyOAuthPopup(
   providerId: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await fetch(`/api/oauth/${encodeURIComponent(providerId)}/url`, {
+  const res = await fetch(resolveApiUrl(`/api/oauth/${encodeURIComponent(providerId)}/url`), {
     credentials: 'include',
   });
-  const data = (await res.json()) as { url?: string; error?: string };
+  const data = (await parseJsonSafe<{ url?: string; error?: string }>(res)) ?? {};
   if (!res.ok || !data.url) {
     return { ok: false, error: data.error || 'Provider OAuth is not configured on the server.' };
   }
@@ -105,7 +117,7 @@ export async function switchThirdPartyDefaultAccount(
   providerId: string,
   accountId: string
 ): Promise<boolean> {
-  const res = await fetch(`/api/oauth/${encodeURIComponent(providerId)}/default`, {
+  const res = await fetch(resolveApiUrl(`/api/oauth/${encodeURIComponent(providerId)}/default`), {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
@@ -118,7 +130,7 @@ export async function disconnectThirdPartyAccount(
   providerId: string,
   accountId?: string
 ): Promise<boolean> {
-  const res = await fetch(`/api/oauth/${encodeURIComponent(providerId)}/disconnect`, {
+  const res = await fetch(resolveApiUrl(`/api/oauth/${encodeURIComponent(providerId)}/disconnect`), {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
@@ -133,19 +145,30 @@ export async function executeThirdPartyAction(payload: {
   accountId?: string;
   params: Record<string, unknown>;
 }): Promise<{ ok: boolean; summary: string; data?: Record<string, unknown>; error?: string }> {
-  const res = await fetch('/api/integrations/execute', {
+  const res = await fetch(resolveApiUrl('/api/integrations/execute'), {
     method: 'POST',
     credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  const data = await res.json();
-  if (!res.ok) {
+  const data = await parseJsonSafe<{
+    ok?: boolean;
+    summary?: string;
+    data?: Record<string, unknown>;
+    error?: string;
+  }>(res);
+  if (!res.ok || !data) {
+    const errMsg = data?.error || 'External API action failed.';
     return {
       ok: false,
-      summary: data.error || 'External API action failed.',
-      error: data.error || 'External API action failed.',
+      summary: errMsg,
+      error: errMsg,
     };
   }
-  return data;
+  return {
+    ok: Boolean(data.ok),
+    summary: data.summary ?? 'Action completed.',
+    data: data.data,
+    error: data.error,
+  };
 }

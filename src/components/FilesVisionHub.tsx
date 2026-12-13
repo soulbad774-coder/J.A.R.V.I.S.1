@@ -12,13 +12,23 @@ import {
   Sparkles,
   Edit3,
   StopCircle,
+  RefreshCw,
 } from 'lucide-react';
 import { ManagedFile } from '../types/jarvis';
+import { fetchApiJson } from '../utils/serverConfig';
+
+export interface SurroundingsRequest {
+  id: number;
+  prompt: string;
+  facing: 'environment' | 'user';
+}
 
 interface FilesVisionHubProps {
   files: ManagedFile[];
   cameraAllowed: boolean;
   fileAccessAllowed: boolean;
+  surroundingsRequest?: SurroundingsRequest | null;
+  onSurroundingsResult?: (result: { ok: boolean; text: string }) => void;
   onUpdateFiles: (next: ManagedFile[]) => void;
   onLogActivity: (action: string, detail: string, outcome: 'success' | 'error' | 'info') => void;
   onRecordUsage: (promptTokens: number, outputTokens: number) => void;
@@ -34,6 +44,8 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
   files,
   cameraAllowed,
   fileAccessAllowed,
+  surroundingsRequest,
+  onSurroundingsResult,
   onUpdateFiles,
   onLogActivity,
   onRecordUsage,
@@ -59,10 +71,13 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
   const [visionError, setVisionError] = useState<string | null>(null);
   const [visionLoading, setVisionLoading] = useState(false);
 
-  // Camera capture state (only activated on user click)
+  // Camera capture state (activated on user click or explicit surroundings request)
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState<'environment' | 'user'>('environment');
+  const [surroundingsStatus, setSurroundingsStatus] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const handledSurroundingsIdRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -187,89 +202,196 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
     e.target.value = '';
   };
 
-  const startCamera = async () => {
-    if (!cameraAllowed) {
-      setVisionError('Camera access is currently disabled in Security Center.');
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setVisionError('Camera API is unavailable in this browser.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-      streamRef.current = stream;
-      setCameraActive(true);
-      setVisionError(null);
-      setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          void videoRef.current.play();
-        }
-      }, 60);
-    } catch (err) {
-      setVisionError(err instanceof Error ? err.message : 'Camera permission denied.');
-    }
-  };
-
   const stopCamera = () => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     setCameraActive(false);
   };
 
-  const captureCameraFrame = () => {
-    if (!videoRef.current) return;
-    const canvas = document.createElement('canvas');
-    canvas.width = videoRef.current.videoWidth || 640;
-    canvas.height = videoRef.current.videoHeight || 480;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
-    setVisionImageUrl(dataUrl);
-    setVisionMime('image/jpeg');
+  const startCamera = async (
+    facingOverride?: 'environment' | 'user'
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!cameraAllowed) {
+      const msg = 'Camera access is currently disabled in Settings & Security.';
+      setVisionError(msg);
+      return { ok: false, error: msg };
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      const msg = 'Camera API is unavailable on this device or browser context.';
+      setVisionError(msg);
+      return { ok: false, error: msg };
+    }
+
+    const desiredFacing = facingOverride ?? cameraFacing;
     stopCamera();
-    onLogActivity('Camera Frame Captured', `${canvas.width}x${canvas.height} JPEG`, 'success');
+
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: desiredFacing } },
+          audio: false,
+        });
+      } catch {
+        // Graceful fallback for laptops or devices without a rear camera selector
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      }
+      streamRef.current = stream;
+      setCameraFacing(desiredFacing);
+      setCameraActive(true);
+      setVisionError(null);
+
+      await new Promise<void>((resolve) => {
+        setTimeout(() => {
+          if (videoRef.current) {
+            videoRef.current.srcObject = stream;
+            void videoRef.current.play().catch(() => {});
+          }
+          resolve();
+        }, 120);
+      });
+      return { ok: true };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Camera permission denied or camera unavailable.';
+      setVisionError(msg);
+      return { ok: false, error: msg };
+    }
   };
 
-  const runVisionAnalysis = async () => {
-    if (!visionImageUrl) {
-      setVisionError('Select an image, screenshot, or camera frame first.');
-      return;
+  const runVisionAnalysis = async (override?: {
+    imageUrl?: string;
+    mimeType?: string;
+    prompt?: string;
+  }): Promise<{ ok: boolean; text: string }> => {
+    const targetImage = override?.imageUrl ?? visionImageUrl;
+    const targetMime = override?.mimeType ?? visionMime;
+    const targetPrompt = override?.prompt ?? visionPrompt;
+
+    if (!targetImage) {
+      const msg = 'Select an image, screenshot, or camera frame first.';
+      setVisionError(msg);
+      return { ok: false, text: msg };
     }
     setVisionLoading(true);
     setVisionError(null);
     setVisionResult(null);
 
     try {
-      const base64 = visionImageUrl.split(',')[1] ?? '';
-      const res = await fetch('/api/vision/analyze', {
+      const base64 = targetImage.split(',')[1] ?? '';
+      const res = await fetchApiJson<{
+        analysis?: string;
+        error?: string;
+        usage?: { promptTokens?: number; outputTokens?: number };
+      }>('/api/vision/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           imageBase64: base64,
-          mimeType: visionMime,
-          prompt: visionPrompt,
+          mimeType: targetMime,
+          prompt: targetPrompt,
         }),
+        timeoutMs: 30000,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setVisionError(data.error ?? 'Vision analysis failed.');
-        onLogActivity('Vision Analysis Error', data.error ?? 'Request failed', 'error');
+      if (!res.ok || !res.data?.analysis) {
+        const errMsg =
+          res.error ??
+          'Vision analysis server is offline. Connect a Server URL in Settings to describe live camera surroundings.';
+        setVisionError(errMsg);
+        onLogActivity('Vision Analysis Error', errMsg, 'error');
+        return { ok: false, text: errMsg };
       } else {
-        setVisionResult(data.analysis);
-        if (data.usage) {
-          onRecordUsage(data.usage.promptTokens ?? 0, data.usage.outputTokens ?? 0);
+        setVisionResult(res.data.analysis);
+        if (res.data.usage) {
+          onRecordUsage(res.data.usage.promptTokens ?? 0, res.data.usage.outputTokens ?? 0);
         }
-        onLogActivity('Vision Analysis Complete', visionPrompt.slice(0, 80), 'success');
+        onLogActivity('Vision Analysis Complete', targetPrompt.slice(0, 80), 'success');
+        return { ok: true, text: res.data.analysis };
       }
     } catch (err) {
-      setVisionError(err instanceof Error ? err.message : 'Network error during Vision analysis.');
+      const errMsg = err instanceof Error ? err.message : 'Network error during Vision analysis.';
+      setVisionError(errMsg);
+      return { ok: false, text: errMsg };
     } finally {
       setVisionLoading(false);
     }
   };
+
+  const captureCameraFrame = (autoAnalyzePrompt?: string): string | null => {
+    if (!videoRef.current) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = videoRef.current.videoWidth || 640;
+    canvas.height = videoRef.current.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+    setVisionImageUrl(dataUrl);
+    setVisionMime('image/jpeg');
+    stopCamera();
+    onLogActivity('Camera Frame Captured', `${canvas.width}x${canvas.height} JPEG`, 'success');
+    if (autoAnalyzePrompt) {
+      void runVisionAnalysis({ imageUrl: dataUrl, mimeType: 'image/jpeg', prompt: autoAnalyzePrompt });
+    }
+    return dataUrl;
+  };
+
+  // Voice/text-triggered surroundings capture flow ("Look around", "View my surroundings", "What do you see?")
+  useEffect(() => {
+    if (!surroundingsRequest || surroundingsRequest.id === handledSurroundingsIdRef.current) {
+      return;
+    }
+    handledSurroundingsIdRef.current = surroundingsRequest.id;
+    let cancelled = false;
+
+    const executeSurroundingsScan = async () => {
+      setActiveTab('vision');
+      setVisionPrompt(surroundingsRequest.prompt);
+      setSurroundingsStatus('Opening mobile camera to view your surroundings...');
+
+      const cam = await startCamera(surroundingsRequest.facing);
+      if (cancelled) return;
+      if (!cam.ok) {
+        setSurroundingsStatus(null);
+        onLogActivity('Surroundings Camera Unavailable', cam.error ?? 'Camera unavailable', 'error');
+        onSurroundingsResult?.({
+          ok: false,
+          text: `Unable to open the camera to view your surroundings: ${cam.error ?? 'permission denied or no camera detected.'}`,
+        });
+        return;
+      }
+
+      setSurroundingsStatus('Camera active — focusing and capturing surroundings...');
+      // Wait briefly for camera auto-exposure & video frames to stabilize
+      await new Promise((resolve) => setTimeout(resolve, 900));
+      if (cancelled) return;
+
+      const dataUrl = captureCameraFrame();
+      if (!dataUrl) {
+        setSurroundingsStatus(null);
+        const msg = 'Camera opened, but no video frame could be captured.';
+        setVisionError(msg);
+        onSurroundingsResult?.({ ok: false, text: msg });
+        return;
+      }
+
+      setSurroundingsStatus('Analyzing your surroundings with J.A.R.V.I.S. Vision...');
+      const analysis = await runVisionAnalysis({
+        imageUrl: dataUrl,
+        mimeType: 'image/jpeg',
+        prompt: surroundingsRequest.prompt,
+      });
+      if (cancelled) return;
+      setSurroundingsStatus(null);
+      onSurroundingsResult?.(analysis);
+    };
+
+    void executeSurroundingsScan();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [surroundingsRequest]);
 
   return (
     <div className="space-y-6">
@@ -615,24 +737,42 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
                 {!cameraActive ? (
                   <button
                     type="button"
-                    onClick={startCamera}
+                    onClick={() => void startCamera('environment')}
                     className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400 cursor-pointer whitespace-nowrap"
                   >
                     <Camera className="h-3.5 w-3.5" />
                     <span>Open Camera</span>
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={stopCamera}
-                    className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 cursor-pointer whitespace-nowrap"
-                  >
-                    <StopCircle className="h-3.5 w-3.5" />
-                    <span>Close Camera</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void startCamera(cameraFacing === 'environment' ? 'user' : 'environment')
+                      }
+                      className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-400 cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>{cameraFacing === 'environment' ? 'Rear Cam' : 'Front Cam'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={stopCamera}
+                      className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 cursor-pointer whitespace-nowrap"
+                    >
+                      <StopCircle className="h-3.5 w-3.5" />
+                      <span>Close</span>
+                    </button>
+                  </>
                 )}
               </div>
             </div>
+
+            {surroundingsStatus && (
+              <div className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+                {surroundingsStatus}
+              </div>
+            )}
 
             {cameraActive ? (
               <div className="space-y-3">
@@ -643,13 +783,27 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
                   muted
                   className="w-full max-h-72 rounded-lg border border-sky-500/30 bg-black object-cover"
                 />
-                <button
-                  type="button"
-                  onClick={captureCameraFrame}
-                  className="w-full rounded-lg bg-sky-500 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
-                >
-                  Capture Snapshot for Analysis
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => captureCameraFrame()}
+                    className="w-full rounded-lg border border-slate-700 bg-slate-900 py-2 text-xs font-semibold text-slate-100 hover:border-sky-400 cursor-pointer"
+                  >
+                    Capture Snapshot
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prompt =
+                        'Describe the user surroundings clearly: objects, people, environment, text signs, and anything notable.';
+                      setVisionPrompt(prompt);
+                      captureCameraFrame(prompt);
+                    }}
+                    className="w-full rounded-lg bg-sky-500 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 cursor-pointer"
+                  >
+                    Capture & Describe Surroundings
+                  </button>
+                </div>
               </div>
             ) : visionImageUrl ? (
               <img
@@ -662,7 +816,7 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
                 <Eye className="h-7 w-7 text-slate-500 mb-2" />
                 <p className="text-sm text-slate-300">No visual frame loaded</p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Load a screenshot, document photo, error message, or open camera on demand.
+                  Say &ldquo;Look around&rdquo; or tap Open Camera to view your surroundings, or load an image.
                 </p>
               </div>
             )}
@@ -670,6 +824,7 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
             <div className="space-y-2">
               <div className="flex flex-wrap gap-2">
                 {[
+                  'Describe my surroundings, objects, and environment clearly',
                   'Extract all text (OCR) accurately',
                   'Diagnose any error shown in this screenshot',
                   'Identify objects, layout, and key details',
@@ -696,7 +851,7 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
               />
               <button
                 type="button"
-                onClick={runVisionAnalysis}
+                onClick={() => void runVisionAnalysis()}
                 disabled={visionLoading}
                 className="flex w-full items-center justify-center gap-2 rounded-lg bg-sky-500 py-2.5 text-sm font-semibold text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer disabled:opacity-50"
               >

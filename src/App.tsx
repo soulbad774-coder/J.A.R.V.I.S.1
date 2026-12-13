@@ -13,6 +13,7 @@ import {
   ActivityLogEntry,
   AssistantState,
   ChatMessage,
+  ChatToolRecord,
   ManagedFile,
   MemoryEntry,
   ModuleId,
@@ -59,19 +60,30 @@ import {
 import { parseVoiceCommand } from './utils/voiceCommands';
 import {
   detectLanguage,
+  DetectedLangCode,
   DetectedLanguage,
   LANGUAGE_PROFILES,
 } from './utils/languageDetect';
+import {
+  extractAutoMemories,
+  mergeLearnedMemories,
+  recordDailyInteractionLearning,
+} from './utils/memoryLearner';
 import {
   detectDeviceEnvironment,
   DeviceEnvironmentSnapshot,
   getNativeWakeServiceStatus,
   NativeWakeServiceStatus,
 } from './utils/androidBridge';
+import {
+  fetchApiJson,
+  getSavedServerUrl,
+  saveServerUrl,
+} from './utils/serverConfig';
 import { CommandHub } from './components/CommandHub';
 import { VoiceStudio } from './components/VoiceStudio';
 import { MarketplaceHub } from './components/MarketplaceHub';
-import { FilesVisionHub } from './components/FilesVisionHub';
+import { FilesVisionHub, SurroundingsRequest } from './components/FilesVisionHub';
 import { DevStudioHub } from './components/DevStudioHub';
 import { RoutinesMemoryHub } from './components/RoutinesMemoryHub';
 import { SecurityPermissionsHub } from './components/SecurityPermissionsHub';
@@ -92,7 +104,7 @@ const NAV_ITEMS: Array<{
   { id: 'files', label: 'Files & Vision', shortLabel: 'Files', icon: FolderOpen },
   { id: 'studio', label: 'Dev Studio', shortLabel: 'Dev', icon: Code2 },
   { id: 'routines', label: 'Routines', shortLabel: 'Auto', icon: Zap },
-  { id: 'security', label: 'Security', shortLabel: 'Sec', icon: ShieldCheck },
+  { id: 'security', label: 'Settings', shortLabel: 'Settings', icon: ShieldCheck },
 ];
 
 function nowClock(): string {
@@ -117,7 +129,21 @@ export default function App() {
   const [liveStatusDetail, setLiveStatusDetail] = useState('');
   const [wakeWordActive, setWakeWordActive] = useState(false);
   const [handsFreeListening, setHandsFreeListening] = useState(false);
-  const [activeLanguage, setActiveLanguage] = useState<DetectedLanguage>(LANGUAGE_PROFILES.en);
+  const [preferredLanguage, setPreferredLanguage] = useState<DetectedLanguage | null>(() => {
+    try {
+      const saved = window.localStorage.getItem('jarvis_preferred_lang_v1') as DetectedLangCode | null;
+      if (saved && saved !== 'unclear' && LANGUAGE_PROFILES[saved]) {
+        return LANGUAGE_PROFILES[saved];
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return null;
+  });
+  const [activeLanguage, setActiveLanguage] = useState<DetectedLanguage>(
+    () => preferredLanguage ?? LANGUAGE_PROFILES.en
+  );
+  const [surroundingsRequest, setSurroundingsRequest] = useState<SurroundingsRequest | null>(null);
   const [nativeWakeStatus, setNativeWakeStatus] = useState<NativeWakeServiceStatus>(() =>
     getNativeWakeServiceStatus(undefined, false)
   );
@@ -137,6 +163,7 @@ export default function App() {
     detail: 'Ready. Enable "Hey Jarvis" to initialize hands-free standby monitoring.',
   });
   const [serverHealthy, setServerHealthy] = useState<boolean | null>(null);
+  const [serverUrl, setServerUrl] = useState<string>(() => getSavedServerUrl());
 
   // Connected Accounts State (Real Google Workspace 1P + Real 3P OAuth)
   const [googleAccounts, setGoogleAccounts] = useState<GoogleConnectedAccount[]>(() =>
@@ -215,7 +242,7 @@ export default function App() {
   useEffect(() => {
     activeLanguageRef.current = activeLanguage;
     wakeEngineRef.current?.setLanguage(
-      activeLanguage.code === 'ur'
+      activeLanguage.code === 'ur' || activeLanguage.code === 'ks'
         ? 'ur-PK'
         : activeLanguage.code === 'hi' || activeLanguage.code === 'hinglish'
         ? 'hi-IN'
@@ -439,13 +466,27 @@ export default function App() {
     };
   }, [appendActivity, pushMessage, speakIfDesired]);
 
-  // Probe server health and device capabilities on mount
+  const probeServerHealth = useCallback(async (targetUrl?: string) => {
+    const res = await fetchApiJson<{ intelligenceReady?: boolean }>('/api/health', {
+      timeoutMs: 7000,
+      overrideBaseUrl: targetUrl !== undefined ? targetUrl : serverUrl,
+      cache: 'no-store',
+    });
+    const healthy = Boolean(res.ok && res.data?.intelligenceReady);
+    setServerHealthy(healthy);
+    return healthy;
+  }, [serverUrl]);
+
+  // Probe server health and device capabilities on mount & whenever serverUrl changes
   useEffect(() => {
     let active = true;
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (active) setServerHealthy(Boolean(data?.intelligenceReady));
+    fetchApiJson<{ intelligenceReady?: boolean }>('/api/health', {
+      timeoutMs: 7000,
+      overrideBaseUrl: serverUrl,
+      cache: 'no-store',
+    })
+      .then((res) => {
+        if (active) setServerHealthy(Boolean(res.ok && res.data?.intelligenceReady));
       })
       .catch(() => {
         if (active) setServerHealthy(false);
@@ -967,6 +1008,20 @@ export default function App() {
         setActiveModule('studio');
       }
 
+      if (security.memoryEnabled && !security.privacyMode) {
+        setMemories((prev) => {
+          const learned = recordDailyInteractionLearning(prev, {
+            routineName: routine.name,
+            topic: 'routine',
+          });
+          if (learned.summaryUpdated) {
+            jarvisStorage.saveMemories(learned.nextMemories);
+            return learned.nextMemories;
+          }
+          return prev;
+        });
+      }
+
       const activeCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
       const summary = `Executed routine "${routine.name}", sir. Completed ${routine.actions.length} local step(s). Currently ${activeCount} queued/active task(s).`;
       pushMessage({ role: 'assistant', text: summary, source: 'local' });
@@ -1009,16 +1064,111 @@ export default function App() {
       pushMessage({ role: 'user', text: trimmed, source });
 
       // 1. Check deterministic local zero-cost voice commands & detect language
-      const parsed = parseVoiceCommand(trimmed);
+      const parsed = parseVoiceCommand(trimmed, preferredLanguage);
       if (parsed.detectedLanguage.code !== 'unclear') {
         setActiveLanguage(parsed.detectedLanguage);
+      }
+
+      // 1b. Auto-learn personal facts, preferences, Kashmiri vocabulary, and daily habits into Memory
+      if (security.memoryEnabled && !security.privacyMode) {
+        const candidates = extractAutoMemories(trimmed);
+        setMemories((prev) => {
+          const merged = mergeLearnedMemories(prev, candidates);
+          const habitUpdated = recordDailyInteractionLearning(merged.next, {
+            topic:
+              parsed.type === 'none'
+                ? parsed.detectedLanguage.code === 'ks'
+                  ? 'Kashmiri'
+                  : 'conversation'
+                : parsed.type,
+          });
+          const finalMemories = habitUpdated.nextMemories;
+          if (merged.added.length > 0 || habitUpdated.summaryUpdated) {
+            jarvisStorage.saveMemories(finalMemories);
+          }
+          if (merged.added.length > 0) {
+            appendActivity(
+              'tool',
+              'Auto-Learned Memory',
+              merged.added.map((c) => c.title).join(', '),
+              'success'
+            );
+          }
+          return finalMemories;
+        });
+      }
+
+      if (parsed.type === 'switch_language' && parsed.targetLanguage) {
+        incrementLocalCommandCount();
+        const target = parsed.targetLanguage;
+        setPreferredLanguage(target);
+        setActiveLanguage(target);
+        try {
+          window.localStorage.setItem('jarvis_preferred_lang_v1', target.code);
+        } catch {
+          // ignore storage failure
+        }
+        const reply = parsed.localResponse ?? `Switched language to ${target.label}, sir.`;
+        pushMessage({ role: 'assistant', text: reply, source: 'local' });
+        appendActivity('voice', 'Language Switched', target.label, 'success');
+        void speakIfDesired(reply, source === 'voice' || target.code === 'ks', target, false);
+        return;
+      }
+
+      if (parsed.type === 'learn_kashmiri' && parsed.kashmiriTerm && parsed.kashmiriMeaning) {
+        incrementLocalCommandCount();
+        setActiveLanguage(LANGUAGE_PROFILES.ks);
+        const reply =
+          parsed.localResponse ??
+          `Shukriya janaab! Me yaad thov — "${parsed.kashmiriTerm}" means "${parsed.kashmiriMeaning}".`;
+        pushMessage({ role: 'assistant', text: reply, source: 'local' });
+        appendActivity(
+          'tool',
+          'Kashmiri Vocabulary Learned',
+          `${parsed.kashmiriTerm} = ${parsed.kashmiriMeaning}`,
+          'success'
+        );
+        void speakIfDesired(reply, source === 'voice', LANGUAGE_PROFILES.ks, false);
+        return;
+      }
+
+      if (parsed.type === 'view_surroundings') {
+        incrementLocalCommandCount();
+        const prompt =
+          parsed.surroundingsPrompt ||
+          'Describe the user surroundings clearly: objects, environment, visible text, and key details.';
+        setActiveModule('files');
+        setSurroundingsRequest({
+          id: Date.now(),
+          prompt,
+          facing: 'environment',
+        });
+        const reply =
+          parsed.localResponse ??
+          'Opening your mobile camera to view your surroundings now, sir.';
+        pushMessage({
+          role: 'assistant',
+          text: reply,
+          source: 'local',
+          tools: [
+            {
+              name: 'view_surroundings',
+              args: { facing: 'environment', prompt },
+              status: 'executed',
+              summary: 'Activated mobile camera to scan surroundings',
+            },
+          ],
+        });
+        appendActivity('files', 'Surroundings Camera Requested', prompt.slice(0, 80), 'info');
+        void speakIfDesired(reply, source === 'voice', parsed.detectedLanguage, false);
+        return;
       }
 
       if (parsed.type === 'unclear') {
         incrementLocalCommandCount();
         const reply =
           parsed.localResponse ??
-          'I did not clearly catch your preferred language, sir. Would you like to continue in English, Hindi, Hinglish, or Urdu?';
+          'I did not clearly catch your preferred language, sir. Would you like to continue in English, Kashmiri (Koshur), Hindi, Hinglish, or Urdu?';
         pushMessage({ role: 'assistant', text: reply, source: 'local' });
         appendActivity('voice', 'Language Clarification', 'Asked operator for preferred language', 'info');
         void speakIfDesired(reply, source === 'voice', LANGUAGE_PROFILES.en, false);
@@ -1178,7 +1328,9 @@ export default function App() {
         const netText = deviceEnv.online ? 'Online' : 'Offline';
         const activeCount = tasks.filter((t) => t.status === 'queued' || t.status === 'running').length;
         const reply =
-          parsed.detectedLanguage.code === 'hi'
+          parsed.detectedLanguage.code === 'ks'
+            ? `Janaab, device ${deviceEnv.userAgentSummary} chhu, network ${netText} chhu, battery ${batText} chhi, te ${activeCount} active task chhi.`
+            : parsed.detectedLanguage.code === 'hi'
             ? `सर, डिवाइस ${deviceEnv.userAgentSummary} है, नेटवर्क ${netText} है, बैटरी ${batText} है, और ${activeCount} सक्रिय टास्क हैं।`
             : parsed.detectedLanguage.code === 'ur'
             ? `سر، ڈیوائس ${deviceEnv.userAgentSummary} ہے، نیٹ ورک ${netText} ہے، بیٹری ${batText} ہے، اور ${activeCount} فعال ٹاسکس ہیں۔`
@@ -1247,13 +1399,15 @@ export default function App() {
       if (serverHealthy === false) {
         incrementLocalCommandCount();
         const honestNotice =
-          parsed.detectedLanguage.code === 'hi'
-            ? 'सर, J.A.R.V.I.S. अभी स्टैंडअलोन ऑफ़लाइन APK मोड में चल रहा है — इस समय कोई क्लाउड AI सर्वर जुड़ा नहीं है। समय, तारीख, टास्क बनाना, डिवाइस स्टेटस, नेविगेशन, फ़ाइल मैनेजर, कोडिंग वर्कस्पेस, और Android वॉइस/वेक-वर्ड बिना किसी API key के पूरी तरह काम कर रहे हैं।'
+          parsed.detectedLanguage.code === 'ks'
+            ? 'Janaab, J.A.R.V.I.S. chhu woni offline mode manz — cloud AI server connected chhu ne. Settings manz Server URL dith hekiv cloud Kashmiri conversation start karith. Local waqt, tareekh, Kashmiri alfaaz yaad thavun, auto-memory, te mobile camera woni ti kaam karan chhi.'
+            : parsed.detectedLanguage.code === 'hi'
+            ? 'सर, J.A.R.V.I.S. अभी स्टैंडअलोन ऑफ़लाइन APK मोड में चल रहा है — इस समय कोई क्लाउड AI सर्वर जुड़ा नहीं है। Settings में Server URL जोड़कर क्लाउड AI शुरू करें। समय, तारीख, टास्क बनाना, डिवाइस स्टेटस, नेविगेशन, ऑटो-मेमोरी और कैमरा बिना किसी API key के काम कर रहे हैं।'
             : parsed.detectedLanguage.code === 'ur'
-            ? 'سر، J.A.R.V.I.S. اس وقت سٹینڈ الون آف لائن APK موڈ میں چل رہا ہے — فی الحال کوئی کلاؤڈ AI سرور منسلک نہیں ہے۔ وقت، تاریخ، ٹاسک بنانا، ڈیوائس سٹیٹس، نیویگیشن، فائل مینیجر، کوڈنگ ورک سپیس، اور اینڈرائیڈ وائس بغیر کسی API key کے مکمل طور پر فعال ہیں۔'
+            ? 'سر، J.A.R.V.I.S. اس وقت سٹینڈ الون آف لائن APK موڈ میں چل رہا ہے — فی الحال کوئی کلاؤڈ AI سرور منسلک نہیں ہے۔ Settings میں Server URL درج کر کے کلاؤڈ AI جوڑیں۔ وقت، تاریخ، ٹاسک بنانا، ڈیوائس سٹیٹس، آٹو میموری اور کیمرہ بغیر کسی API key کے فعال ہیں۔'
             : parsed.detectedLanguage.code === 'hinglish'
-            ? 'Sir, J.A.R.V.I.S. abhi standalone offline APK mode mein chal raha hai — koi cloud AI backend connected nahi hai. Time, date, task creation, device status, flashlight, navigation, File Manager, Dev Studio, aur Android speech/wake-word bina kisi API key ke kaam kar rahe hain.'
-            : 'J.A.R.V.I.S. is running in standalone offline mode with no cloud AI server connected. Open-ended cloud AI answers are unavailable here (no API key is required or requested). Built-in local commands — time, date, task creation, device & battery status, flashlight, navigation, File Manager, Dev Studio, Routines, and Android voice/wake-word — are active now.';
+            ? 'Sir, J.A.R.V.I.S. abhi standalone offline APK mode mein chal raha hai — koi cloud AI backend connected nahi hai. Settings mein Server URL daal kar connect kar sakte hain. Time, date, task creation, auto-memory, Kashmiri vocabulary learning, device status, aur camera bina kisi API key ke kaam kar rahe hain.'
+            : 'J.A.R.V.I.S. is running in standalone offline mode with no cloud AI server connected. Enter your Server URL in Settings to enable full cloud AI answers (no API key required). Local commands — Kashmiri learning, auto-memory, time, date, tasks, camera, device status, and Android voice/wake-word — are active now.';
         pushMessage({ role: 'assistant', text: honestNotice, source: 'local' });
         setAssistantState(liveConnected || wakeActiveRef.current ? 'LISTENING' : 'IDLE');
         void speakIfDesired(honestNotice, source === 'voice', parsed.detectedLanguage, false);
@@ -1275,14 +1429,20 @@ export default function App() {
 
         const activeMemories =
           !security.privacyMode && security.memoryEnabled
-            ? memories.slice(0, 8).map((m) => ({
+            ? memories.slice(0, 16).map((m) => ({
                 title: m.title,
                 content: m.content,
                 project: m.project,
               }))
             : [];
 
-        const res = await fetch('/api/chat', {
+        const res = await fetchApiJson<{
+          reply?: string;
+          error?: string;
+          executedTools?: ChatToolRecord[];
+          usage?: { promptTokens?: number; outputTokens?: number };
+          detectedLanguage?: DetectedLanguage;
+        }>('/api/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1292,13 +1452,15 @@ export default function App() {
             memories: activeMemories,
             connectedServices: buildConnectedServicesContext(),
             isVoiceMode: source === 'voice',
+            preferredLanguage: preferredLanguage?.code,
           }),
+          timeoutMs: 25000,
         });
 
-        const data = await res.json();
+        const data = res.data ?? {};
         if (!res.ok) {
           setAssistantState('ERROR');
-          const errText = data.error ?? 'Intelligence engine returned an error.';
+          const errText = res.error ?? 'Intelligence engine returned an error.';
           setLiveStatusDetail(errText);
           pushMessage({ role: 'system', text: `Error: ${errText}`, source: 'local' });
           appendActivity('ai', 'Command Failed', errText, 'error');
@@ -1379,6 +1541,19 @@ export default function App() {
               appendActivity('tool', 'Routine Created', createdRoutine.name, 'success');
             } else if (tool.name === 'navigate_module' && tool.args?.module) {
               setActiveModule(tool.args.module as ModuleId);
+            } else if (tool.name === 'view_surroundings') {
+              const facing = tool.args?.facing === 'user' ? 'user' : 'environment';
+              const prompt = String(
+                tool.args?.prompt ??
+                  'Describe the user surroundings clearly: objects, people, environment, text signs, and key details.'
+              );
+              setActiveModule('files');
+              setSurroundingsRequest({
+                id: Date.now(),
+                prompt,
+                facing,
+              });
+              appendActivity('files', 'Surroundings Camera Activated', prompt.slice(0, 80), 'info');
             } else if (tool.status === 'pending_confirmation' && tool.args) {
               // Route real Google Workspace or Third-Party OAuth automation
               const isGoogleTool = [
@@ -1527,6 +1702,7 @@ export default function App() {
       memories,
       messages,
       oauthOverview,
+      preferredLanguage,
       pushMessage,
       recordUsage,
       routines,
@@ -1858,6 +2034,17 @@ export default function App() {
             files={managedFiles}
             cameraAllowed={security.cameraAllowed}
             fileAccessAllowed={security.fileAccessAllowed}
+            surroundingsRequest={surroundingsRequest}
+            onSurroundingsResult={(result) => {
+              pushMessage({
+                role: result.ok ? 'assistant' : 'system',
+                text: result.text,
+                source: 'local',
+              });
+              if (result.ok) {
+                void speakIfDesired(result.text, true, activeLanguageRef.current, false);
+              }
+            }}
             onUpdateFiles={handleUpdateManagedFiles}
             onLogActivity={(action, detail, outcome) =>
               appendActivity('files', action, detail, outcome)
@@ -1900,6 +2087,23 @@ export default function App() {
           <SecurityPermissionsHub
             security={security}
             activityLogs={activityLogs}
+            serverUrl={serverUrl}
+            serverHealthy={serverHealthy}
+            onUpdateServerUrl={async (nextRawUrl) => {
+              const saved = saveServerUrl(nextRawUrl);
+              if (!saved.ok) return { ok: false, error: saved.error };
+              setServerUrl(saved.url);
+              const healthy = await probeServerHealth(saved.url);
+              appendActivity(
+                'security',
+                saved.url ? 'Server URL Updated' : 'Server URL Reset',
+                saved.url
+                  ? `${saved.url} (${healthy ? 'Connected' : 'Local fallback until reachable'})`
+                  : 'Using default app origin / standalone offline mode',
+                healthy ? 'success' : 'info'
+              );
+              return { ok: true, url: saved.url, healthy };
+            }}
             onUpdateSecurity={handleUpdateSecurity}
             onEmergencyStop={handleEmergencyStop}
             onLogActivity={(action, detail, outcome) =>

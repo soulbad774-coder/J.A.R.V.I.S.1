@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   ShieldCheck,
   OctagonAlert,
@@ -8,14 +8,23 @@ import {
   CheckCircle2,
   AlertTriangle,
   Activity,
+  Server,
+  RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { ActivityLogEntry, SecurityConfig } from '../types/jarvis';
 import { ANDROID_CAPABILITIES } from '../utils/androidBridge';
 import { generateSalt, hashPin } from '../services/storage';
+import { testServerConnection } from '../utils/serverConfig';
 
 interface SecurityPermissionsHubProps {
   security: SecurityConfig;
   activityLogs: ActivityLogEntry[];
+  serverUrl: string;
+  serverHealthy: boolean | null;
+  onUpdateServerUrl: (
+    nextRawUrl: string
+  ) => Promise<{ ok: true; url: string; healthy: boolean } | { ok: false; error: string }>;
   onUpdateSecurity: (next: SecurityConfig) => void;
   onEmergencyStop: () => void;
   onLogActivity: (action: string, detail: string, outcome: 'success' | 'blocked' | 'error' | 'info') => void;
@@ -24,14 +33,86 @@ interface SecurityPermissionsHubProps {
 export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
   security,
   activityLogs,
+  serverUrl,
+  serverHealthy,
+  onUpdateServerUrl,
   onUpdateSecurity,
   onEmergencyStop,
   onLogActivity,
 }) => {
   const [activeTab, setActiveTab] = useState<'security' | 'permissions'>('security');
+  const [serverDraft, setServerDraft] = useState(serverUrl);
+  const [serverBusy, setServerBusy] = useState<'saving' | 'testing' | null>(null);
+  const [serverFeedback, setServerFeedback] = useState<{
+    tone: 'success' | 'error' | 'info';
+    text: string;
+  } | null>(null);
   const [newPin, setNewPin] = useState('');
   const [pinMessage, setPinMessage] = useState<string | null>(null);
   const [permStates, setPermStates] = useState<Record<string, { status: string; ok: boolean }>>({});
+
+  useEffect(() => {
+    setServerDraft(serverUrl);
+  }, [serverUrl]);
+
+  const handleSaveServerUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setServerBusy('saving');
+    setServerFeedback(null);
+    const result = await onUpdateServerUrl(serverDraft);
+    setServerBusy(null);
+    if (!result.ok) {
+      setServerFeedback({ tone: 'error', text: result.error });
+      return;
+    }
+    setServerDraft(result.url);
+    if (!result.url) {
+      setServerFeedback({
+        tone: 'info',
+        text: 'Cleared custom server URL. Using default app origin / standalone APK local mode.',
+      });
+    } else if (result.healthy) {
+      setServerFeedback({
+        tone: 'success',
+        text: `Saved and connected to ${result.url}.`,
+      });
+    } else {
+      setServerFeedback({
+        tone: 'info',
+        text: `Saved ${result.url}. Server is currently unreachable or in limited mode — local offline commands remain active.`,
+      });
+    }
+  };
+
+  const handleTestServerUrl = async () => {
+    setServerBusy('testing');
+    setServerFeedback(null);
+    const probe = await testServerConnection(serverDraft);
+    setServerBusy(null);
+    setServerFeedback({
+      tone: probe.ok ? (probe.intelligenceReady ? 'success' : 'info') : 'error',
+      text: probe.detail,
+    });
+    onLogActivity(
+      'Server Connection Test',
+      `${probe.resolvedUrl} — ${probe.detail}`,
+      probe.ok ? 'success' : 'error'
+    );
+  };
+
+  const handleResetServerUrl = async () => {
+    setServerBusy('saving');
+    setServerFeedback(null);
+    const result = await onUpdateServerUrl('');
+    setServerBusy(null);
+    if (result.ok) {
+      setServerDraft('');
+      setServerFeedback({
+        tone: 'info',
+        text: 'Restored default connection (same-origin web or standalone APK local mode).',
+      });
+    }
+  };
 
   const handleSetPin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -113,16 +194,16 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#080E1E] p-5">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-100">
-            Security Center & Transparent Permission Onboarding
+            Settings, Server URL & Security Center
           </h2>
           <p className="text-xs text-slate-400">
-            Zero hardcoded keys, zero API-key prompts, hardware kill switches, and honest browser vs. Android permission boundaries.
+            Configure your J.A.R.V.I.S. server URL for APK or cloud connectivity, manage hardware kill switches, and review permissions.
           </p>
         </div>
 
         <div
           role="tablist"
-          aria-label="Security and Permissions view"
+          aria-label="Settings and Permissions view"
           className="flex items-center gap-1 rounded-lg border border-slate-800 bg-[#050811] p-1"
         >
           <button
@@ -137,7 +218,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
             }`}
           >
             <ShieldCheck className="h-3.5 w-3.5" />
-            <span>Security Center</span>
+            <span>Settings & Security</span>
           </button>
           <button
             type="button"
@@ -157,7 +238,120 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
       </div>
 
       {activeTab === 'security' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="space-y-6">
+          {/* Server URL Configuration Card */}
+          <section className="rounded-xl border border-sky-500/25 bg-[#080E1E] p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Server className="h-4 w-4 text-sky-400" />
+                  <h3 className="font-display text-base font-semibold text-slate-100">
+                    Server URL
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-400">
+                  Enter your deployed J.A.R.V.I.S. server URL to connect the Android APK or web client to live cloud AI, Live Voice, and Vision. Leave empty for default / standalone offline mode.
+                </p>
+              </div>
+              <span
+                className={`text-xs font-mono px-2.5 py-1 rounded-md border whitespace-nowrap ${
+                  serverHealthy
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                    : 'border-slate-700 bg-slate-900 text-slate-300'
+                }`}
+              >
+                {serverHealthy ? 'Cloud Server Connected' : 'Standalone / Local Mode'}
+              </span>
+            </div>
+
+            <form onSubmit={handleSaveServerUrl} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="jarvis-server-url-input"
+                  className="block text-xs font-medium text-slate-300 mb-1.5"
+                >
+                  Backend Server URL
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="jarvis-server-url-input"
+                    type="text"
+                    inputMode="url"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    value={serverDraft}
+                    onChange={(e) => setServerDraft(e.target.value)}
+                    placeholder="https://your-jarvis-server.run.app"
+                    className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-[#050811] px-3.5 py-2.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                  />
+                  <div className="flex flex-wrap sm:flex-nowrap gap-2">
+                    <button
+                      type="submit"
+                      disabled={serverBusy !== null}
+                      className="rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      {serverBusy === 'saving' ? 'Saving...' : 'Save URL'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={serverBusy !== null}
+                      onClick={() => void handleTestServerUrl()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3.5 py-2.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${serverBusy === 'testing' ? 'animate-spin' : ''}`} />
+                      <span>{serverBusy === 'testing' ? 'Testing...' : 'Test Connection'}</span>
+                    </button>
+                    {serverUrl && (
+                      <button
+                        type="button"
+                        disabled={serverBusy !== null}
+                        onClick={() => void handleResetServerUrl()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs text-slate-300 hover:text-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span>
+                  Active endpoint:{' '}
+                  <code className="font-mono text-sky-300">
+                    {serverUrl || 'Default (current origin / APK offline engine)'}
+                  </code>
+                </span>
+                <span>Saved locally on this device · No API keys required</span>
+              </div>
+
+              {serverFeedback && (
+                <p
+                  role="status"
+                  className={`text-xs flex items-center gap-1.5 ${
+                    serverFeedback.tone === 'success'
+                      ? 'text-emerald-400'
+                      : serverFeedback.tone === 'error'
+                      ? 'text-rose-400'
+                      : 'text-sky-300'
+                  }`}
+                >
+                  {serverFeedback.tone === 'success' ? (
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                  ) : serverFeedback.tone === 'error' ? (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Server className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{serverFeedback.text}</span>
+                </p>
+              )}
+            </form>
+          </section>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Emergency Stop + PIN Lock + Kill Switches */}
           <div className="lg:col-span-5 space-y-5">
             <section className="rounded-xl border border-rose-500/30 bg-[#0B0F1E] p-5 space-y-3">
@@ -351,6 +545,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
               )}
             </div>
           </section>
+        </div>
         </div>
       ) : (
         /* Permission Onboarding Wizard */

@@ -12,6 +12,7 @@ import {
   type DetectedLangCode,
   type DetectedLanguage,
 } from '../utils/languageDetect';
+import { resolveApiUrl, resolveLiveWsUrl } from '../utils/serverConfig';
 
 export interface LiveSessionCallbacks {
   onStatusChange: (status: 'connecting' | 'connected' | 'disconnected' | 'error', detail?: string) => void;
@@ -324,14 +325,19 @@ export class JarvisAudioEngine {
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws/live?voice=${encodeURIComponent(
-      settings.voiceName
-    )}&persona=${encodeURIComponent(settings.persona)}`;
+    const wsUrl = resolveLiveWsUrl(settings.voiceName, settings.persona);
 
     callbacks.onStatusChange('connecting', 'Establishing real-time audio link...');
 
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid Live Voice WebSocket URL.';
+      this.disconnectLiveVoice();
+      callbacks.onStatusChange('error', msg);
+      return;
+    }
     this.ws = ws;
 
     ws.onopen = () => {
@@ -512,6 +518,22 @@ export class JarvisAudioEngine {
       return personaMatch ?? langPool[0];
     }
 
+    // For Kashmiri (ks) if no ks-* voice is installed, prefer Urdu (ur-*), then Hindi (hi-IN), then Indian English (en-IN)
+    if (lang.code === 'ks') {
+      const urPool = voices.filter((v) => v.lang.toLowerCase().startsWith('ur'));
+      if (urPool.length > 0) {
+        return urPool.find((v) => personaRe.test(v.name)) ?? urPool[0];
+      }
+      const hiPool = voices.filter((v) => v.lang.toLowerCase().startsWith('hi'));
+      if (hiPool.length > 0) {
+        return hiPool.find((v) => personaRe.test(v.name)) ?? hiPool[0];
+      }
+      const enInPool = voices.filter((v) => v.lang.toLowerCase() === 'en-in');
+      if (enInPool.length > 0) {
+        return enInPool.find((v) => personaRe.test(v.name)) ?? enInPool[0];
+      }
+    }
+
     // For Urdu if no ur-* voice is installed, try Hindi (hi-IN) voice before falling back to English
     if (lang.code === 'ur') {
       const hiPool = voices.filter((v) => v.lang.toLowerCase().startsWith('hi'));
@@ -556,7 +578,7 @@ export class JarvisAudioEngine {
 
     if (preferServerTts) {
       try {
-        const res = await fetch('/api/voice/tts', {
+        const res = await fetch(resolveApiUrl('/api/voice/tts'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

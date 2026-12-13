@@ -98,28 +98,43 @@ class JarvisWebBridge(
 
     @JavascriptInterface
     fun getDeviceTelemetry(): String {
-        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
-        val level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-        val charging = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            bm?.isCharging ?: false
-        } else {
-            false
-        }
-        val hasFlash = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)
-        val hasSpeech = SpeechRecognizer.isRecognitionAvailable(activity)
+        return try {
+            val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+            val level = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+            val charging = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                bm?.isCharging ?: false
+            } else {
+                false
+            }
+            val hasFlash = activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_FLASH)
+            val hasSpeech = SpeechRecognizer.isRecognitionAvailable(activity)
 
-        return JSONObject().apply {
-            put("manufacturer", Build.MANUFACTURER)
-            put("model", Build.MODEL)
-            put("androidRelease", Build.VERSION.RELEASE)
-            put("sdkInt", Build.VERSION.SDK_INT)
-            put("batterySupported", level in 0..100)
-            put("batteryLevel", if (level in 0..100) level else JSONObject.NULL)
-            put("batteryCharging", charging)
-            put("flashlightSupported", hasFlash)
-            put("speechRecognitionAvailable", hasSpeech)
-            put("ttsReady", ttsReady)
-        }.toString()
+            JSONObject().apply {
+                put("manufacturer", Build.MANUFACTURER)
+                put("model", Build.MODEL)
+                put("androidRelease", Build.VERSION.RELEASE)
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("batterySupported", level in 0..100)
+                put("batteryLevel", if (level in 0..100) level else JSONObject.NULL)
+                put("batteryCharging", charging)
+                put("flashlightSupported", hasFlash)
+                put("speechRecognitionAvailable", hasSpeech)
+                put("ttsReady", ttsReady)
+            }.toString()
+        } catch (_: Exception) {
+            JSONObject().apply {
+                put("manufacturer", Build.MANUFACTURER)
+                put("model", Build.MODEL)
+                put("androidRelease", Build.VERSION.RELEASE)
+                put("sdkInt", Build.VERSION.SDK_INT)
+                put("batterySupported", false)
+                put("batteryLevel", JSONObject.NULL)
+                put("batteryCharging", false)
+                put("flashlightSupported", false)
+                put("speechRecognitionAvailable", false)
+                put("ttsReady", ttsReady)
+            }.toString()
+        }
     }
 
     @JavascriptInterface
@@ -169,9 +184,19 @@ class JarvisWebBridge(
                     liveRecognizer = null
                 }
                 val locale = Locale.forLanguageTag(bcp47.ifBlank { "en-US" })
-                val res = engine.setLanguage(locale)
+                var res = engine.setLanguage(locale)
                 if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
-                    engine.language = Locale.US
+                    val fallbacks = if (bcp47.lowercase(Locale.ROOT).startsWith("ks")) {
+                        listOf("ur-PK", "ur-IN", "hi-IN", "en-IN", "en-US")
+                    } else {
+                        listOf("en-IN", "en-US")
+                    }
+                    for (tag in fallbacks) {
+                        res = engine.setLanguage(Locale.forLanguageTag(tag))
+                        if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
+                            break
+                        }
+                    }
                 }
                 engine.setSpeechRate(speed.coerceIn(0.6f, 1.6f))
                 engine.setPitch(pitch.coerceIn(0.6f, 1.5f))
@@ -312,50 +337,66 @@ class JarvisWebBridge(
 
     @JavascriptInterface
     fun startWakeWordService(): Boolean {
-        val micGranted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.RECORD_AUDIO
-        ) == PackageManager.PERMISSION_GRANTED
+        return try {
+            val micGranted = ContextCompat.checkSelfPermission(
+                activity,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
 
-        if (!micGranted) {
-            requestAndroid15Permissions()
-            return false
-        }
+            if (!micGranted) {
+                requestAndroid15Permissions()
+                return false
+            }
 
-        val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
-            action = JarvisWakeWordService.ACTION_START
+            val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
+                action = JarvisWakeWordService.ACTION_START
+            }
+            ContextCompat.startForegroundService(activity, intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        ContextCompat.startForegroundService(activity, intent)
-        return true
     }
 
     @JavascriptInterface
     fun stopWakeWordService(): Boolean {
-        val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
-            action = JarvisWakeWordService.ACTION_STOP
+        return try {
+            val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
+                action = JarvisWakeWordService.ACTION_STOP
+            }
+            activity.startService(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        activity.startService(intent)
-        return true
     }
 
     @JavascriptInterface
     fun pauseWakeWordForLiveVoice(): Boolean {
         if (!JarvisWakeWordService.isRunning) return false
-        val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
-            action = JarvisWakeWordService.ACTION_PAUSE_FOR_LIVE_VOICE
+        return try {
+            val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
+                action = JarvisWakeWordService.ACTION_PAUSE_FOR_LIVE_VOICE
+            }
+            activity.startService(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        activity.startService(intent)
-        return true
     }
 
     @JavascriptInterface
     fun resumeWakeWordStandby(): Boolean {
         if (!JarvisWakeWordService.isRunning) return false
-        val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
-            action = JarvisWakeWordService.ACTION_RESUME_STANDBY
+        return try {
+            val intent = Intent(activity, JarvisWakeWordService::class.java).apply {
+                action = JarvisWakeWordService.ACTION_RESUME_STANDBY
+            }
+            activity.startService(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        activity.startService(intent)
-        return true
     }
 
     @JavascriptInterface
@@ -374,8 +415,12 @@ class JarvisWebBridge(
             true
         }
 
-        val pm = activity.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val batteryExempt = pm.isIgnoringBatteryOptimizations(activity.packageName)
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryExempt = try {
+            pm?.isIgnoringBatteryOptimizations(activity.packageName) ?: false
+        } catch (_: Exception) {
+            false
+        }
 
         return JSONObject().apply {
             put("supported", true)

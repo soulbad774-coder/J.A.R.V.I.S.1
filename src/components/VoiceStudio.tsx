@@ -3,6 +3,7 @@ import { Volume2, Mic, CheckCircle2, AlertTriangle, RotateCcw, Save, Play } from
 import { VoicePreset, VoiceSettings } from '../types/jarvis';
 import { DiagnosticResult, jarvisAudio } from '../services/audioEngine';
 import { DEFAULT_VOICE_SETTINGS } from '../services/storage';
+import { fetchApiJson } from '../utils/serverConfig';
 
 interface VoiceStudioProps {
   settings: VoiceSettings;
@@ -81,9 +82,11 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   }, [settings]);
 
   useEffect(() => {
-    fetch('/api/voice/voices')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
+    fetchApiJson<{ voices?: VoicePreset[]; dynamicLiveSwitchNote?: string }>('/api/voice/voices', {
+      timeoutMs: 8000,
+    })
+      .then((res) => {
+        const data = res.data;
         if (data?.voices && Array.isArray(data.voices) && data.voices.length > 0) {
           setPresets(data.voices);
         }
@@ -170,7 +173,11 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
     setDiagBusy('tts');
     const started = performance.now();
     try {
-      const res = await fetch('/api/voice/tts', {
+      const res = await fetchApiJson<{
+        audioBase64?: string;
+        voiceName?: string;
+        error?: string;
+      }>('/api/voice/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -179,23 +186,25 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
           persona: draft.persona,
           speed: draft.speed,
         }),
+        timeoutMs: 15000,
       });
-      const data = await res.json();
       const elapsedMs = Math.round(performance.now() - started);
-      if (!res.ok || !data.audioBase64) {
+      if (!res.ok || !res.data?.audioBase64) {
         const fail: DiagnosticResult = {
           ok: false,
           label: 'Neural Speech Endpoint Error',
-          detail: data.error ?? `HTTP ${res.status} — browser fallback synthesis remains available.`,
+          detail:
+            res.error ??
+            `HTTP ${res.status || 'ERR'} — built-in device speech synthesis remains available.`,
         };
         setTtsDiag(fail);
         onLogActivity('TTS Diagnostic Error', fail.detail, 'error');
       } else {
-        const bytes = Math.round((data.audioBase64.length * 3) / 4);
+        const bytes = Math.round((res.data.audioBase64.length * 3) / 4);
         const pass: DiagnosticResult = {
           ok: true,
           label: 'Neural Voice Stream Verified',
-          detail: `Received ${(bytes / 1024).toFixed(1)} KB 24 kHz WAV for "${data.voiceName}" in ${elapsedMs} ms.`,
+          detail: `Received ${(bytes / 1024).toFixed(1)} KB 24 kHz WAV for "${res.data.voiceName ?? draft.voiceName}" in ${elapsedMs} ms.`,
         };
         setTtsDiag(pass);
         onLogActivity('TTS Diagnostic Verified', pass.detail, 'success');

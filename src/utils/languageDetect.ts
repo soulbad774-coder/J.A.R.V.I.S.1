@@ -4,7 +4,7 @@
  * Hinglish (Romanized Hindi/Urdu), other non-Latin scripts, and unclear input detection.
  */
 
-export type DetectedLangCode = 'hi' | 'ur' | 'hinglish' | 'en' | 'other' | 'unclear';
+export type DetectedLangCode = 'hi' | 'ur' | 'ks' | 'hinglish' | 'en' | 'other' | 'unclear';
 
 export interface DetectedLanguage {
   code: DetectedLangCode;
@@ -16,7 +16,112 @@ export interface DetectedLanguage {
 
 const DEVANAGARI_RE = /[\u0900-\u097F]/;
 const URDU_ARABIC_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
+// Distinct Kashmiri Perso-Arabic letters (ٲ، ٳ، ؠ، ۆ، وٗ، ۄ، یٛ)
+const KASHMIRI_SCRIPT_RE = /[\u0672\u0673\u0620\u06C6\u06C4\u0657\u0656]/;
 const OTHER_NON_LATIN_RE = /[\u0980-\u09FF\u0A00-\u0A7F\u0A80-\u0AFF\u0B80-\u0BFF\u0C00-\u0C7F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF\u0400-\u04FF]/;
+
+// Distinct Kashmiri (Koshur) vocabulary in Perso-Arabic, Devanagari, and Romanized Kashmiri
+const KASHMIRI_PERSO_ARABIC_WORDS = [
+  'کٲشُر',
+  'کٲشر',
+  'تُہؠ',
+  'توہہ',
+  'چھِو',
+  'چُھس',
+  'چُھکھ',
+  'چُھ',
+  'چَھ',
+  'وارَے',
+  'واریاہ',
+  'کیٛاہ',
+  'کِتھ',
+  'پَٲٹھؠ',
+  'بِہ',
+  'میون',
+  'چون',
+  'پَنُن',
+  'وُچھ',
+  'وَنِو',
+  'کَرِو',
+  'شُکریہ',
+  'آداب',
+];
+
+const KASHMIRI_DEVANAGARI_WORDS = [
+  'कॉशुर',
+  'कश्मीरी',
+  'तोह्य',
+  'छिव',
+  'छुस',
+  'छुख',
+  'वारय',
+  'वारियाह',
+  'क्याह',
+  'म्योन',
+  'चोन',
+  'पनुन',
+  'वुछ',
+];
+
+const KASHMIRI_ROMAN_KEYWORDS = new Set([
+  'koshur',
+  'kashur',
+  'kashmiri',
+  'chhiv',
+  'chhukh',
+  'chhus',
+  'chhu',
+  'chha',
+  'chu',
+  'chiv',
+  'tohi',
+  'toh',
+  'tseh',
+  'tsah',
+  'warai',
+  'waria',
+  'wariah',
+  'waray',
+  'myon',
+  'myoon',
+  'chon',
+  'choon',
+  'panun',
+  'panin',
+  'kariv',
+  'karun',
+  'vaniv',
+  'waniv',
+  'wanun',
+  'wuchh',
+  'wuchhiv',
+  'kyaah',
+  'kyah',
+  'kith',
+  'peth',
+  'paeth',
+  'manz',
+  'yeti',
+  'tati',
+  'yoor',
+  'toor',
+  'mouj',
+  'moul',
+  'kahwa',
+  'posh',
+  'sheen',
+  'treesh',
+  'batte',
+  'gash',
+  'nab',
+  'khosh',
+  'poz',
+  'thav',
+  'booz',
+  'booziv',
+  'aadaab',
+  'adab',
+]);
 
 // Distinct high-signal Hinglish / Roman-Hindi / Roman-Urdu vocabulary
 const HINGLISH_KEYWORDS = new Set([
@@ -129,9 +234,19 @@ const ENGLISH_COMMON = new Set([
   'marketplace', 'security', 'files', 'vision', 'routines', 'memory', 'code', 'project',
   'status', 'battery', 'search', 'find', 'show', 'tell', 'me', 'my', 'a', 'an', 'to', 'of',
   'in', 'on', 'for', 'with', 'about', 'that', 'this', 'today', 'tomorrow', 'now', 'ok', 'okay',
+  'camera', 'look', 'around', 'surroundings', 'see', 'speak', 'talk', 'learn', 'remember',
 ]);
 
 export const LANGUAGE_PROFILES: Record<DetectedLangCode, DetectedLanguage> = {
+  ks: {
+    code: 'ks',
+    bcp47: 'ks-IN',
+    label: 'Kashmiri (Koshur)',
+    ttsStyleCue:
+      'Authentic, natural Kashmiri (Koshur) pronunciation with genuine Kashmiri vowel cadence, gentle palatalization, and warm respectful tone',
+    aiDirective:
+      'The user wants KASHMIRI (Koshur / کٲشُر). You MUST reply strictly in proper, idiomatic, grammatically accurate Kashmiri (Koshur) — using natural Kashmiri verbs (chhu, chha, chhiv, chhus, kariv, waniv, wuchhiv), polite pronouns (tohi / janaab / sir), and genuine Kashmiri expressions rather than Hindi or Urdu. Match the user\'s script (Perso-Arabic Kashmiri کٲشُر if they write in Perso-Arabic, Devanagari Kashmiri if they write in Devanagari, or clear natural Romanized Kashmiri when speaking or writing in Latin script). If the user teaches you a Kashmiri word or phrase, acknowledge it warmly in Kashmiri and call save_memory to store it under project "Kashmiri Vocabulary".',
+  },
   hi: {
     code: 'hi',
     bcp47: 'hi-IN',
@@ -183,13 +298,55 @@ export const LANGUAGE_PROFILES: Record<DetectedLangCode, DetectedLanguage> = {
     label: 'Unclear',
     ttsStyleCue: 'Calm, polite conversational English pronunciation',
     aiDirective:
-      'The user input language is unclear or ambiguous. Briefly and politely ask which language they prefer (for example: English, Hindi, Hinglish, or Urdu).',
+      'The user input language is unclear or ambiguous. Briefly and politely ask which language they prefer (for example: English, Kashmiri, Hindi, Hinglish, or Urdu).',
   },
 };
+
+/**
+ * Detects explicit user requests to switch J.A.R.V.I.S.'s spoken/reply language
+ * (e.g. "speak in Kashmiri", "Kashmiri mein baat karo", "reply in English").
+ */
+export function detectExplicitLanguageRequest(rawText: string): DetectedLanguage | null {
+  const lower = rawText.trim().toLowerCase();
+  if (!lower) return null;
+
+  const isSwitchVerb =
+    /\b(?:speak|talk|reply|respond|answer|chat|switch|use|converse|bolo|bol|boliye|baat\s+karo|kariv|waniv)\b/i.test(
+      lower
+    ) || /(?:بات\s+کرو|بولو|بولیں|बात\s+करो|बोलो|बोलिए|کٲشُر\s*وَنِو)/.test(rawText);
+
+  if (
+    (isSwitchVerb && /\b(?:kashmiri|koshur|kashur)\b/i.test(lower)) ||
+    /^(?:kashmiri|koshur)\s*(?:mode|please|mein|me)?[.!?]*$/i.test(lower) ||
+    /(?:کٲشُر|کٲشر|کشمیری)\s*(?:منز|میں|وَنِو|بولو|بات)/.test(rawText) ||
+    /(?:कश्मीरी|कॉशुर)\s*(?:में|बोलो|बात)/.test(rawText)
+  ) {
+    return LANGUAGE_PROFILES.ks;
+  }
+
+  if (isSwitchVerb && /\b(?:hindi)\b/i.test(lower)) {
+    return LANGUAGE_PROFILES.hi;
+  }
+  if (isSwitchVerb && /\b(?:urdu)\b/i.test(lower)) {
+    return LANGUAGE_PROFILES.ur;
+  }
+  if (isSwitchVerb && /\b(?:hinglish)\b/i.test(lower)) {
+    return LANGUAGE_PROFILES.hinglish;
+  }
+  if (isSwitchVerb && /\b(?:english)\b/i.test(lower)) {
+    return LANGUAGE_PROFILES.en;
+  }
+
+  return null;
+}
 
 export function detectLanguage(rawText: string): DetectedLanguage {
   const text = rawText.trim();
   if (!text) return LANGUAGE_PROFILES.unclear;
+
+  // Explicit request like "speak in Kashmiri" immediately activates Kashmiri
+  const explicit = detectExplicitLanguageRequest(text);
+  if (explicit) return explicit;
 
   // Strip pure punctuation/numbers check
   const lettersOnly = text.replace(/[\s\d\p{P}\p{S}]+/gu, '');
@@ -197,14 +354,23 @@ export function detectLanguage(rawText: string): DetectedLanguage {
     return LANGUAGE_PROFILES.unclear;
   }
 
-  // 1. Devanagari script -> Hindi
-  if (DEVANAGARI_RE.test(text)) {
-    return LANGUAGE_PROFILES.hi;
+  // 1. Perso-Arabic script -> distinguish Kashmiri (Koshur) vs Urdu
+  if (URDU_ARABIC_RE.test(text)) {
+    if (
+      KASHMIRI_SCRIPT_RE.test(text) ||
+      KASHMIRI_PERSO_ARABIC_WORDS.some((w) => text.includes(w))
+    ) {
+      return LANGUAGE_PROFILES.ks;
+    }
+    return LANGUAGE_PROFILES.ur;
   }
 
-  // 2. Perso-Arabic script -> Urdu
-  if (URDU_ARABIC_RE.test(text)) {
-    return LANGUAGE_PROFILES.ur;
+  // 2. Devanagari script -> distinguish Kashmiri vs Hindi
+  if (DEVANAGARI_RE.test(text)) {
+    if (KASHMIRI_DEVANAGARI_WORDS.some((w) => text.includes(w))) {
+      return LANGUAGE_PROFILES.ks;
+    }
+    return LANGUAGE_PROFILES.hi;
   }
 
   // 3. Other non-Latin scripts -> Auto-matched other language
@@ -212,7 +378,7 @@ export function detectLanguage(rawText: string): DetectedLanguage {
     return LANGUAGE_PROFILES.other;
   }
 
-  // 4. Latin script: distinguish Hinglish vs English vs unclear gibberish
+  // 4. Latin script: distinguish Romanized Kashmiri vs Hinglish vs English vs unclear
   const words = text
     .toLowerCase()
     .replace(/[^a-z\s']/g, ' ')
@@ -223,16 +389,28 @@ export function detectLanguage(rawText: string): DetectedLanguage {
     return LANGUAGE_PROFILES.unclear;
   }
 
+  let kashmiriHits = 0;
   let hinglishHits = 0;
   let englishHits = 0;
 
   for (const w of words) {
+    if (KASHMIRI_ROMAN_KEYWORDS.has(w)) kashmiriHits++;
     if (HINGLISH_KEYWORDS.has(w)) hinglishHits++;
     if (ENGLISH_COMMON.has(w)) englishHits++;
   }
 
+  // Distinct high-signal Romanized Kashmiri tokens (even 1 unmistakable Kashmiri word like "chhiv", "tohi", "koshur", "wuchh", "warai")
+  const strongKashmiriHits = words.filter(
+    (w) =>
+      KASHMIRI_ROMAN_KEYWORDS.has(w) &&
+      !['aadaab', 'adab', 'ab', 'nab', 'sheen', 'posh'].includes(w)
+  ).length;
+
+  if (strongKashmiriHits >= 1 || kashmiriHits >= 2) {
+    return LANGUAGE_PROFILES.ks;
+  }
+
   // Strong Hinglish signal: even 1 distinct Hinglish word like "kya", "kaise", "batao", "namaste"
-  // (excluding ambiguous "main" alone if surrounded by pure English code terms)
   const nonAmbiguousHinglishHits = words.filter(
     (w) => HINGLISH_KEYWORDS.has(w) && w !== 'main' && w !== 'band' && w !== 'hum' && w !== 'mat'
   ).length;

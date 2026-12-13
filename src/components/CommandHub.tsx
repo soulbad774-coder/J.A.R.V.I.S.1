@@ -53,9 +53,10 @@ interface CommandHubProps {
 }
 
 const QUICK_COMMANDS = [
+  'Speak in Kashmiri',
+  'Look around',
   'What is the time?',
   'Create a task to review daily priorities',
-  'Check Gmail integration status',
   'Open Voice Studio',
 ];
 
@@ -321,7 +322,7 @@ export const CommandHub: React.FC<CommandHubProps> = ({
                 Command & Conversation Stream
               </h2>
               <p className="text-xs text-slate-400">
-                Language: {activeLanguageLabel} · Auto-matches English, Hindi, Hinglish, Urdu
+                Language: {activeLanguageLabel} · Auto-matches English, Kashmiri (Koshur), Hindi, Hinglish, Urdu
               </p>
             </div>
             <div className="text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap shrink-0">
@@ -424,7 +425,7 @@ export const CommandHub: React.FC<CommandHubProps> = ({
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              placeholder='Ask in English, Hindi, Hinglish, or Urdu — or say "Hey Jarvis"...'
+              placeholder='Ask in English, Kashmiri (Koshur), Hindi, Hinglish, or Urdu — or say "Look around"...'
               className="flex-1 rounded-lg border border-slate-700 bg-[#050811] px-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
             />
             <button

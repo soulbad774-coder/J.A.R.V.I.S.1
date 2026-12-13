@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import http from 'http';
 import path from 'path';
@@ -9,8 +9,8 @@ import {
   GoogleGenAI,
   Modality,
   Type,
-  FunctionDeclaration,
-  LiveServerMessage,
+  type FunctionDeclaration,
+  type LiveServerMessage,
 } from '@google/genai';
 import {
   detectLanguage,
@@ -105,18 +105,21 @@ function buildJarvisSystemPrompt(
 
   const languageRule = detectedLang
     ? `- STRICT LANGUAGE MATCHING: ${detectedLang.aiDirective}`
-    : '- STRICT LANGUAGE MATCHING: On EVERY turn, automatically detect the exact language of the user\'s latest utterance (English, Hindi, Hinglish, Urdu, or any other language) and reply strictly in that EXACT same language, script, conversational style, tone, and natural pronunciation/accent. If the user speaks Hindi, reply in natural Hindi (Devanagari). If the user speaks Urdu, reply in natural Urdu. If the user speaks Hinglish, reply naturally in Hinglish. If the user speaks English, reply in English. NEVER stay in English when the user speaks Hindi, Urdu, or Hinglish. NEVER translate the user\'s words into another language unless they explicitly ask you to translate. Maintain your selected male/female voice personality while adapting language and pronunciation. If the user\'s language is unclear, briefly and politely ask which language they prefer.';
+    : '- STRICT LANGUAGE MATCHING: On EVERY turn, automatically detect the exact language of the user\'s latest utterance (English, Kashmiri/Koshur, Hindi, Hinglish, Urdu, or any other language) and reply strictly in that EXACT same language, script, conversational style, tone, and natural pronunciation/accent. If the user speaks Kashmiri or asks you to speak Kashmiri, reply strictly in proper, natural Kashmiri (Koshur) — using authentic Kashmiri grammar and vocabulary rather than Hindi/Urdu. If the user speaks Hindi, reply in natural Hindi (Devanagari). If the user speaks Urdu, reply in natural Urdu. If the user speaks Hinglish, reply naturally in Hinglish. If the user speaks English, reply in English. NEVER translate unless explicitly asked.';
 
   return [
     'You are J.A.R.V.I.S. (Just A Rather Very Intelligent System), a voice-first personal AI operating system.',
     styleDesc,
     'CORE RULES:',
     '- Your ONLY identity is J.A.R.V.I.S. Never mention any underlying AI provider, cloud model brand, or external assistant name.',
-    '- Address the user respectfully as "Sir" (or natural equivalent in their language) when appropriate without sounding repetitive or robotic.',
+    '- Address the user respectfully as "Sir" (or "Janaab" in Kashmiri/Urdu, or natural equivalent in their language) when appropriate without sounding repetitive or robotic.',
     languageRule,
+    '- KASHMIRI (KOSHUR) CAPABILITY & LEARNING: You actively learn and speak proper Kashmiri (Koshur / کٲشُر) whenever requested. Use any saved "Kashmiri Vocabulary" memory entries naturally. When the user teaches you a Kashmiri word, phrase, or correction, store it immediately with save_memory under project "Kashmiri Vocabulary".',
+    '- CONTINUOUS DAILY LEARNING & AUTO-MEMORY: Whenever the user shares important personal facts, preferences, daily schedules, habits, routines, goals, contacts, or corrections, proactively call save_memory (and create_routine when they describe a recurring daily routine) so you develop and personalize over time.',
+    '- MOBILE CAMERA SURROUNDINGS: Whenever the user asks you to look around, open the camera, view their surroundings, or tell them what you see in front of them, call the view_surroundings tool so the app opens the mobile camera and analyzes their surroundings.',
     '- Never translate the user\'s words into another language unless explicitly requested.',
     isVoiceMode
-      ? '- Keep voice responses crisp, natural, and concise (1-3 spoken sentences unless detailed explanation is explicitly requested). If greeted with "Hey Jarvis", reply naturally with "Yes, sir." (or the natural equivalent in the user\'s spoken language) and immediately adapt your spoken accent and pronunciation to the user\'s language on every turn.'
+      ? '- Keep voice responses crisp, natural, and concise (1-3 spoken sentences unless detailed explanation is explicitly requested). If greeted with "Hey Jarvis", reply naturally with "Yes, sir." (or "Awa janaab, waniv." in Kashmiri / natural equivalent) and immediately adapt your spoken accent and pronunciation to the user\'s language on every turn.'
       : '- Be concise, structured, and natural. Use clear plain prose unless code is requested.',
     '- HONESTY PROTOCOL: Strictly distinguish between planning, attempting, executing, and completing a task. NEVER pretend an external action (sending email, creating a GitHub repo, uploading to Drive/YouTube, toggling Android hardware, reading private notifications, running background microphone service in a standard web browser) succeeded unless an authorized tool or native bridge actually executed and confirmed it. When an external integration or native Android bridge is unavailable in browser mode, state that clearly and direct the user to the App Marketplace or Permission Setup.',
     '- Never suggest running arbitrary shell commands or bypassing device permissions.',
@@ -184,6 +187,25 @@ const jarvisTools: FunctionDeclaration[] = [
         },
       },
       required: ['module'],
+    },
+  },
+  {
+    name: 'view_surroundings',
+    description:
+      'Open the user\'s mobile/device rear camera in Vision Lab to view and describe their physical surroundings upon request.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: {
+          type: Type.STRING,
+          description: 'What to look for or describe in the surroundings.',
+        },
+        camera: {
+          type: Type.STRING,
+          description: 'Camera direction: environment (rear) or user (front). Defaults to environment.',
+        },
+      },
+      required: ['prompt'],
     },
   },
   {
@@ -378,6 +400,47 @@ app.set('trust proxy', 1); // Required behind reverse proxy for Secure SameSite=
 app.disable('x-powered-by');
 app.use(express.json({ limit: '15mb' }));
 app.use(cookieParser());
+
+// Allow cross-origin API access from the bundled J.A.R.V.I.S. Android APK WebView
+// (https://appassets.androidplatform.net) and local dev/emulator origins.
+const ALLOWED_APK_ORIGINS = new Set([
+  'https://appassets.androidplatform.net',
+  'capacitor://localhost',
+  'http://localhost',
+  'https://localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+app.use('/api', (req: Request, res: Response, next) => {
+  const origin = req.headers.origin;
+  const appOrigin = (() => {
+    try {
+      return process.env.APP_URL ? new URL(process.env.APP_URL).origin : '';
+    } catch {
+      return '';
+    }
+  })();
+
+  if (
+    origin &&
+    (ALLOWED_APK_ORIGINS.has(origin) ||
+      (appOrigin && origin === appOrigin) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin))
+  ) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
 
 const BASE_COOKIE_OPTIONS = {
   httpOnly: true,
@@ -815,6 +878,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       memories = [],
       connectedServices = [],
       isVoiceMode = false,
+      preferredLanguage,
     } = req.body ?? {};
 
     if (typeof message !== 'string' || message.trim().length === 0 || message.length > 8000) {
@@ -836,8 +900,8 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       : [];
 
     const memoryContext = Array.isArray(memories) && memories.length > 0
-      ? `\nACTIVE PROJECT MEMORY (user-approved):\n${memories
-          .slice(0, 10)
+      ? `\nACTIVE PROJECT & LEARNED MEMORY (user-approved):\n${memories
+          .slice(0, 16)
           .map((m: { title?: string; content?: string; project?: string }) =>
             `- [${String(m.project ?? 'General').slice(0, 40)}] ${String(m.title ?? '').slice(0, 80)}: ${String(m.content ?? '').slice(0, 240)}`
           )
@@ -848,20 +912,38 @@ app.post('/api/chat', async (req: Request, res: Response) => {
       ? connectedServices.filter((s): s is string => typeof s === 'string').slice(0, 20)
       : [];
 
-    const detectedLang = detectLanguage(message.trim());
+    const rawLang = detectLanguage(message.trim());
+    const preferredProfile =
+      typeof preferredLanguage === 'string' && preferredLanguage in LANGUAGE_PROFILES
+        ? LANGUAGE_PROFILES[preferredLanguage as DetectedLangCode]
+        : null;
+    const detectedLang =
+      preferredProfile?.code === 'ks' && rawLang.code === 'en' ? preferredProfile : rawLang;
 
     const systemInstruction =
       buildJarvisSystemPrompt(safePersona, Boolean(isVoiceMode), detectedLang) +
       memoryContext +
       `\nCURRENTLY CONNECTED EXTERNAL SERVICES: ${connectedList.length > 0 ? connectedList.join(', ') : 'None (Browser standalone mode — external OAuth/native bridges require setup in App Marketplace or Permission Setup)'}`;
 
-    const contents = [
+    const rawContents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [
       ...safeHistory.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
+        role: (m.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
         parts: [{ text: m.text.slice(0, 2000) }],
       })),
       { role: 'user', parts: [{ text: message.trim() }] },
     ];
+
+    // Ensure contents always starts with a 'user' turn and strictly alternates user/model roles
+    const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+    for (const turn of rawContents) {
+      if (contents.length === 0 && turn.role !== 'user') continue;
+      const last = contents[contents.length - 1];
+      if (last && last.role === turn.role) {
+        last.parts[0].text = `${last.parts[0].text}\n${turn.parts[0].text}`.slice(0, 4000);
+      } else {
+        contents.push({ role: turn.role, parts: [{ text: turn.parts[0].text }] });
+      }
+    }
 
     const firstPass = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -1078,6 +1160,27 @@ app.post('/api/chat', async (req: Request, res: Response) => {
                   ? 'Executing read query against the connected official API now; results will appear immediately.'
                   : 'Prepared action for explicit operator confirmation modal. Do NOT claim the action is completed yet — tell the user to confirm in the dialog.',
               },
+            },
+          };
+        }
+
+        if (name === 'view_surroundings') {
+          const prompt = String(
+            args.prompt ?? 'Describe the surroundings in this camera frame clearly and concisely.'
+          ).slice(0, 400);
+          const camera = args.camera === 'user' ? 'user' : 'environment';
+          const summary = `Opening mobile ${camera === 'environment' ? 'rear' : 'front'} camera to view surroundings.`;
+          executedTools.push({
+            name,
+            args: { prompt, camera },
+            status: 'executed',
+            summary,
+          });
+          return {
+            functionResponse: {
+              id: call.id,
+              name,
+              response: { ok: true, summary },
             },
           };
         }

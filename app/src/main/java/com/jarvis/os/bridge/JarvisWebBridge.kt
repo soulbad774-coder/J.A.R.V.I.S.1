@@ -24,10 +24,12 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.jarvis.os.network.AndroidGeminiClient
 import com.jarvis.os.permissions.StartupPermissionManager
 import com.jarvis.os.service.JarvisWakeWordService
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Exposes window.JarvisAndroidBridge to the J.A.R.V.I.S. WebView:
@@ -44,6 +46,7 @@ class JarvisWebBridge(
 ) : TextToSpeech.OnInitListener {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newCachedThreadPool()
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var liveRecognizer: SpeechRecognizer? = null
@@ -482,6 +485,40 @@ class JarvisWebBridge(
     }
 
     @JavascriptInterface
+    fun hasNativeGeminiClient(): Boolean = true
+
+    @JavascriptInterface
+    fun verifyGeminiKeyAsync(requestId: String, apiKey: String): Boolean {
+        if (requestId.isBlank()) return false
+        ioExecutor.execute {
+            val resultJson = AndroidGeminiClient.verifyApiKey(apiKey)
+            emitNativeGeminiResult(requestId, resultJson)
+        }
+        return true
+    }
+
+    @JavascriptInterface
+    fun generateGeminiAsync(requestId: String, apiKey: String, payloadJson: String): Boolean {
+        if (requestId.isBlank()) return false
+        ioExecutor.execute {
+            val resultJson = AndroidGeminiClient.generateContent(apiKey, payloadJson)
+            emitNativeGeminiResult(requestId, resultJson)
+        }
+        return true
+    }
+
+    private fun emitNativeGeminiResult(requestId: String, resultJson: String) {
+        val idArg = JSONObject.quote(requestId)
+        val payloadArg = JSONObject.quote(resultJson)
+        activity.runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__jarvisOnNativeGeminiResult && window.__jarvisOnNativeGeminiResult($idArg, $payloadArg);",
+                null
+            )
+        }
+    }
+
+    @JavascriptInterface
     fun requestBatteryOptimizationExemption(): Boolean {
         return openAndroidSettings("battery")
     }
@@ -525,6 +562,10 @@ class JarvisWebBridge(
             tts?.stop()
             tts?.shutdown()
             tts = null
+        } catch (_: Exception) {
+        }
+        try {
+            ioExecutor.shutdownNow()
         } catch (_: Exception) {
         }
     }

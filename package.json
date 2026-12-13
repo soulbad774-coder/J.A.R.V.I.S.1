@@ -11,7 +11,8 @@
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
     "test": "tsx --test src/utils/core.test.ts",
-    "sync:android": "npm run build && rm -rf app/src/main/assets && mkdir -p app/src/main/assets && cp -r dist/. app/src/main/assets/"
+    "sync:android": "npm run build && node scripts/verify-release-build.mjs --sync",
+    "verify:release": "node scripts/verify-release-build.mjs"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",

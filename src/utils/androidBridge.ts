@@ -149,6 +149,9 @@ export interface JarvisAndroidBridgeApi {
   requestAndroid15Permissions?: () => boolean;
   requestAllStartupPermissions?: () => boolean;
   getRuntimePermissionsStatus?: () => NativeRuntimePermissionsStatus | string;
+  hasNativeGeminiClient?: () => boolean;
+  verifyGeminiKeyAsync?: (requestId: string, apiKey: string) => boolean;
+  generateGeminiAsync?: (requestId: string, apiKey: string, payloadJson: string) => boolean;
   requestBatteryOptimizationExemption?: () => boolean;
 }
 
@@ -159,6 +162,7 @@ declare global {
     __jarvisOnVoiceCommand?: (transcript: string) => void;
     __jarvisOnServiceStatusChanged?: (statusJson: string | NativeWakeServiceStatus) => void;
     __jarvisOnPermissionsChanged?: (statusJson: string | NativeRuntimePermissionsStatus) => void;
+    __jarvisOnNativeGeminiResult?: (requestId: string, resultJson: string) => void;
     __jarvisOnNativeTtsDone?: () => void;
     __jarvisOnNativeLiveState?: (state: string, detail: string) => void;
     __jarvisOnNativeInputLevel?: (rms: number) => void;

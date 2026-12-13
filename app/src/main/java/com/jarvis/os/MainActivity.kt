@@ -429,7 +429,7 @@ class MainActivity : AppCompatActivity() {
             "/api/health" -> Triple(
                 200,
                 "OK",
-                """{"ok":true,"intelligenceReady":false,"mode":"android-standalone"}"""
+                """{"ok":true,"geminiConfigured":false,"mode":"android-standalone","nativeGeminiBridge":true,"model":"gemini-4-hydrogen"}"""
             )
             "/api/oauth/providers" -> Triple(
                 200,
@@ -444,7 +444,7 @@ class MainActivity : AppCompatActivity() {
             else -> Triple(
                 503,
                 "Service Unavailable",
-                """{"error":"J.A.R.V.I.S. is running in standalone offline Android APK mode. Built-in voice commands, Android speech recognition, text-to-speech, file picker, coding workspace, tasks, and routines are active without API keys."}"""
+                """{"error":"No hosted server is connected in standalone Android APK mode. Paste and verify your personal Gemini API key in Settings to use Gemini via the native Android bridge."}"""
             )
         }
         return WebResourceResponse(

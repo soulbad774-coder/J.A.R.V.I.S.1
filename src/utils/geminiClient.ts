@@ -35,6 +35,8 @@ export interface GeminiServerResult {
 export interface ServerHealthSnapshot {
   ok: boolean;
   geminiConfigured: boolean;
+  mode?: string;
+  nativeGeminiBridge?: boolean;
   model?: string;
   liveModel?: string;
 }
@@ -210,7 +212,86 @@ export function parseSseEventLine(line: string): ParsedSseEvent | null {
   }
 }
 
+const nativeGeminiPending = new Map<
+  string,
+  { resolve: (raw: string) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+>();
+let nativeGeminiSeq = 0;
+
+export function isNativeAndroidGeminiBridgeAvailable(): boolean {
+  if (typeof window === 'undefined') return false;
+  const bridge = window.JarvisAndroidBridge;
+  return Boolean(
+    bridge &&
+      typeof bridge.verifyGeminiKeyAsync === 'function' &&
+      typeof bridge.generateGeminiAsync === 'function'
+  );
+}
+
+function ensureNativeGeminiCallbackRegistered(): void {
+  if (typeof window === 'undefined') return;
+  if (!window.__jarvisOnNativeGeminiResult) {
+    window.__jarvisOnNativeGeminiResult = (requestId: string, resultJson: string) => {
+      const entry = nativeGeminiPending.get(requestId);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      nativeGeminiPending.delete(requestId);
+      entry.resolve(resultJson);
+    };
+  }
+}
+
+function dispatchNativeGeminiBridge(
+  invoker: (requestId: string) => boolean,
+  timeoutMs = 45_000
+): Promise<Record<string, unknown>> {
+  ensureNativeGeminiCallbackRegistered();
+  const requestId = `native-gemini-${Date.now()}-${++nativeGeminiSeq}`;
+
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      nativeGeminiPending.delete(requestId);
+      reject(new Error(`Native Android Gemini request timed out after ${Math.round(timeoutMs / 1000)}s.`));
+    }, timeoutMs);
+
+    nativeGeminiPending.set(requestId, {
+      resolve: (raw: string) => {
+        try {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          resolve(parsed);
+        } catch {
+          reject(new Error('Native Android Gemini bridge returned malformed JSON.'));
+        }
+      },
+      reject,
+      timer,
+    });
+
+    try {
+      const dispatched = invoker(requestId);
+      if (!dispatched) {
+        clearTimeout(timer);
+        nativeGeminiPending.delete(requestId);
+        reject(new Error('Native Android Gemini bridge rejected the request.'));
+      }
+    } catch (err) {
+      clearTimeout(timer);
+      nativeGeminiPending.delete(requestId);
+      reject(err instanceof Error ? err : new Error('Unable to invoke native Android Gemini bridge.'));
+    }
+  });
+}
+
 export async function checkServerHealth(): Promise<ServerHealthSnapshot> {
+  if (isNativeAndroidGeminiBridgeAvailable()) {
+    return {
+      ok: true,
+      geminiConfigured: Boolean(getCustomApiKey()),
+      mode: 'android-standalone',
+      nativeGeminiBridge: true,
+      model: 'gemini-4-hydrogen',
+    };
+  }
   try {
     const res = await fetch('/api/health', { cache: 'no-store' });
     if (!res.ok) {
@@ -220,6 +301,8 @@ export async function checkServerHealth(): Promise<ServerHealthSnapshot> {
     return {
       ok: Boolean(data.ok),
       geminiConfigured: Boolean(data.geminiConfigured),
+      mode: data.mode,
+      nativeGeminiBridge: Boolean(data.nativeGeminiBridge),
       model: data.model,
       liveModel: data.liveModel,
     };
@@ -282,6 +365,55 @@ export async function verifyGeminiApiKey(candidateKey?: string): Promise<VerifyK
     }
   }
 
+  if (isNativeAndroidGeminiBridgeAvailable()) {
+    const keyToVerify = candidateKey !== undefined ? candidateKey.trim() : getCustomApiKey();
+    if (!keyToVerify) {
+      return {
+        ok: false,
+        verified: false,
+        mode: 'custom',
+        error: 'Paste your personal Gemini API key above and tap Verify & Save to activate Gemini AI inside the Android APK.',
+        checks: {
+          format: { ok: false, detail: 'No API key saved yet' },
+          textModel: { ok: false, detail: 'Skipped' },
+          liveVoice: { ok: false, detail: 'Skipped' },
+        },
+      };
+    }
+
+    try {
+      const parsed = await dispatchNativeGeminiBridge(
+        (reqId) => Boolean(window.JarvisAndroidBridge?.verifyGeminiKeyAsync?.(reqId, keyToVerify)),
+        30_000
+      );
+      const checks = parseVerifyChecks(parsed.checks);
+      if (!parsed.ok || !parsed.verified) {
+        return {
+          ok: false,
+          verified: false,
+          mode: 'custom',
+          checks,
+          error: toDisplayString(parsed.error ?? parsed, 'API key verification failed.'),
+        };
+      }
+      return {
+        ok: true,
+        verified: true,
+        mode: 'custom',
+        model: typeof parsed.model === 'string' ? parsed.model : undefined,
+        latencyMs: typeof parsed.latencyMs === 'number' ? parsed.latencyMs : undefined,
+        checks,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        verified: false,
+        mode: 'custom',
+        error: err instanceof Error ? err.message : 'Unable to verify API key on Android.',
+      };
+    }
+  }
+
   try {
     const res = await fetch('/api/gemini/verify', {
       method: 'POST',
@@ -334,6 +466,67 @@ export async function callGeminiServer(options: {
   timeoutMs?: number;
 }): Promise<GeminiServerResult> {
   const timeoutMs = options.timeoutMs ?? 45000;
+
+  if (isNativeAndroidGeminiBridgeAvailable()) {
+    const customKey = getCustomApiKey();
+    if (!customKey) {
+      return {
+        ok: false,
+        status: 401,
+        reply: null,
+        error: 'Paste and verify your personal Gemini API key in Settings to use Gemini AI in the Android APK.',
+      };
+    }
+
+    try {
+      const payloadJson = JSON.stringify({
+        parts: options.parts,
+        systemInstruction: options.systemInstruction,
+      });
+      const parsed = await dispatchNativeGeminiBridge(
+        (reqId) => Boolean(window.JarvisAndroidBridge?.generateGeminiAsync?.(reqId, customKey, payloadJson)),
+        timeoutMs
+      );
+      const status = typeof parsed.status === 'number' ? parsed.status : parsed.ok ? 200 : 502;
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          status,
+          reply: null,
+          error: toDisplayString(parsed.error ?? parsed, 'Gemini request failed.'),
+        };
+      }
+      const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : '';
+      if (!reply) {
+        return {
+          ok: false,
+          status,
+          reply: null,
+          error: 'No text reply was returned by the model. Please try again.',
+        };
+      }
+      const usageMeta = parsed.usage as { promptTokens?: number; outputTokens?: number } | undefined;
+      return {
+        ok: true,
+        status,
+        reply,
+        usage: usageMeta
+          ? {
+              promptTokens: Number(usageMeta.promptTokens ?? 0),
+              outputTokens: Number(usageMeta.outputTokens ?? 0),
+            }
+          : undefined,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        reply: null,
+        error: err instanceof Error ? err.message : 'Native Android Gemini request failed.',
+      };
+    }
+  }
+
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
@@ -416,6 +609,18 @@ export async function streamGeminiServer(options: {
   timeoutMs?: number;
   onChunk?: (accumulatedText: string, delta: string) => void;
 }): Promise<GeminiServerResult> {
+  if (isNativeAndroidGeminiBridgeAvailable()) {
+    const result = await callGeminiServer({
+      parts: options.parts,
+      systemInstruction: options.systemInstruction,
+      timeoutMs: options.timeoutMs,
+    });
+    if (result.ok && result.reply) {
+      options.onChunk?.(result.reply, result.reply);
+    }
+    return result;
+  }
+
   const timeoutMs = options.timeoutMs ?? 60000;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;

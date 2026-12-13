@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "generatedAtUtc": "2026-12-13T11:02:49.067Z",
+  "fileCount": 3,
+  "totalBytes": 833234,
+  "files": [
+    {
+      "path": "assets/index-BpD7Wwz1.css",
+      "bytes": 44213,
+      "sha256": "c23b8efdf1c9549e4df103bc8652693499dc43a26ba3b096919eac5fbabbaf46"
+    },
+    {
+      "path": "assets/index-Djl8QkcZ.js",
+      "bytes": 787427,
+      "sha256": "43cc6d7da8bf892d8a0dab55d8b2dd9a28dfd24ac8a46158f28e2b5a29b8ddde"
+    },
+    {
+      "path": "index.html",
+      "bytes": 1594,
+      "sha256": "9486a43634ea1c5789793f172906d5426f08592b25111ad29a236a3d152d3a3a"
+    }
+  ]
+}

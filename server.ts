@@ -8,6 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 
 const PORT = Number(process.env.PORT || 3000);
 const TEXT_MODEL = 'gemini-4-hydrogen';
+const CUSTOM_KEY_FALLBACK_MODEL = 'gemini-2.5-flash';
 const LIVE_MODEL = 'gemini-4-live';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim() ?? '';
 
@@ -148,6 +149,12 @@ function extractHttpStatus(err: unknown): number {
     }
   }
   return 502;
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  const msg = extractServerErrorMessage(err, '');
+  return status === 404 || /NOT_FOUND|is not found for API version/i.test(msg);
 }
 
 function formatFriendlyApiError(err: unknown): { status: number; message: string } {
@@ -373,13 +380,27 @@ async function startServer() {
     const startedAt = Date.now();
     try {
       const textStartedAt = Date.now();
-      const response = await client.models.generateContent({
-        model: TEXT_MODEL,
-        contents: 'Reply with OK',
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      let activeModel = TEXT_MODEL;
+      let response;
+      try {
+        response = await client.models.generateContent({
+          model: activeModel,
+          contents: 'Reply with OK',
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } catch (primaryErr) {
+        if (mode === 'custom' && isModelNotFoundError(primaryErr)) {
+          activeModel = CUSTOM_KEY_FALLBACK_MODEL;
+          response = await client.models.generateContent({
+            model: activeModel,
+            contents: 'Reply with OK',
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
       const textLatencyMs = Date.now() - textStartedAt;
       const text = (response.text ?? '').trim();
       if (!text) {
@@ -390,7 +411,7 @@ async function startServer() {
           error: 'API key responded without output. Please try again.',
           checks: {
             format: { ok: true, detail: 'Key format valid' },
-            textModel: { ok: false, model: TEXT_MODEL, latencyMs: textLatencyMs, detail: 'Empty response' },
+            textModel: { ok: false, model: activeModel, latencyMs: textLatencyMs, detail: 'Empty response' },
             liveVoice: { ok: false, model: LIVE_MODEL, detail: 'Skipped' },
           },
         });
@@ -404,12 +425,12 @@ async function startServer() {
         ok: true,
         verified: true,
         mode,
-        model: TEXT_MODEL,
+        model: activeModel,
         liveModel: LIVE_MODEL,
         latencyMs: Date.now() - startedAt,
         checks: {
           format: { ok: true, detail: 'Key format valid' },
-          textModel: { ok: true, model: TEXT_MODEL, latencyMs: textLatencyMs, detail: 'Text, vision & streaming ready' },
+          textModel: { ok: true, model: activeModel, latencyMs: textLatencyMs, detail: `Text, vision & streaming ready (${activeModel})` },
           liveVoice: {
             ok: liveProbe.ok,
             model: LIVE_MODEL,
@@ -437,7 +458,7 @@ async function startServer() {
   // Non-streaming Gemini generate endpoint (chat fallback, vision analysis, dev studio agents)
   app.post('/api/gemini/generate', async (req, res) => {
     const customKey = sanitizeCustomKey(req.header('x-custom-gemini-key'));
-    const { client } = getStandardClient(customKey);
+    const { client, mode } = getStandardClient(customKey);
 
     if (!client) {
       res.status(503).json({
@@ -460,14 +481,27 @@ async function startServer() {
         : undefined;
 
     try {
-      const response = await client.models.generateContent({
-        model: TEXT_MODEL,
-        contents: [{ role: 'user', parts: validation.parts }],
-        config: {
-          ...(systemInstruction ? { systemInstruction } : {}),
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      let response;
+      try {
+        response = await client.models.generateContent({
+          model: TEXT_MODEL,
+          contents: [{ role: 'user', parts: validation.parts }],
+          config: {
+            ...(systemInstruction ? { systemInstruction } : {}),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } catch (primaryErr) {
+        if (mode === 'custom' && isModelNotFoundError(primaryErr)) {
+          response = await client.models.generateContent({
+            model: CUSTOM_KEY_FALLBACK_MODEL,
+            contents: [{ role: 'user', parts: validation.parts }],
+            config: systemInstruction ? { systemInstruction } : undefined,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
 
       const reply = (response.text ?? '').trim();
       if (!reply) {
@@ -495,7 +529,7 @@ async function startServer() {
   // Streaming Gemini generate endpoint via Server-Sent Events (SSE)
   app.post('/api/gemini/stream', async (req, res) => {
     const customKey = sanitizeCustomKey(req.header('x-custom-gemini-key'));
-    const { client } = getStandardClient(customKey);
+    const { client, mode } = getStandardClient(customKey);
 
     if (!client) {
       res.status(503).json({
@@ -532,14 +566,27 @@ async function startServer() {
     });
 
     try {
-      const stream = await client.models.generateContentStream({
-        model: TEXT_MODEL,
-        contents: [{ role: 'user', parts: validation.parts }],
-        config: {
-          ...(systemInstruction ? { systemInstruction } : {}),
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      let stream;
+      try {
+        stream = await client.models.generateContentStream({
+          model: TEXT_MODEL,
+          contents: [{ role: 'user', parts: validation.parts }],
+          config: {
+            ...(systemInstruction ? { systemInstruction } : {}),
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } catch (primaryErr) {
+        if (mode === 'custom' && isModelNotFoundError(primaryErr)) {
+          stream = await client.models.generateContentStream({
+            model: CUSTOM_KEY_FALLBACK_MODEL,
+            contents: [{ role: 'user', parts: validation.parts }],
+            config: systemInstruction ? { systemInstruction } : undefined,
+          });
+        } else {
+          throw primaryErr;
+        }
+      }
 
       let fullText = '';
       let promptTokens = 0;

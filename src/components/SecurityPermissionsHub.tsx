@@ -21,6 +21,7 @@ import {
   clearCustomApiKey,
   formatVerificationSummary,
   getCustomApiKey,
+  isNativeAndroidGeminiBridgeAvailable,
   maskApiKey,
   saveCustomApiKey,
   toDisplayString,
@@ -45,6 +46,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
   onLogActivity,
 }) => {
   const [activeTab, setActiveTab] = useState<'security' | 'permissions'>('security');
+  const isAndroidNativeBridge = isNativeAndroidGeminiBridgeAvailable();
   const [savedCustomKey, setSavedCustomKey] = useState<string>(() => getCustomApiKey());
   const [keyDraft, setKeyDraft] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -135,9 +137,17 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
     setKeyDraft('');
     setKeyFeedback({
       tone: 'info',
-      text: 'Switched back to the built-in default server key.',
+      text: isAndroidNativeBridge
+        ? 'Cleared saved API key from this device.'
+        : 'Switched back to the built-in default server key.',
     });
-    onLogActivity('API Key Reset', 'Reverted to default server Gemini key', 'info');
+    onLogActivity(
+      'API Key Reset',
+      isAndroidNativeBridge
+        ? 'Cleared saved personal Gemini key on device'
+        : 'Reverted to default server Gemini key',
+      'info'
+    );
   };
 
   const handleSetPin = async (e: React.FormEvent) => {
@@ -307,11 +317,15 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
                 <div className="flex items-center gap-2">
                   <KeyRound className="h-4 w-4 text-sky-400" />
                   <h3 className="font-display text-base font-semibold text-slate-100">
-                    Gemini API Key (Optional Fallback)
+                    {isAndroidNativeBridge
+                      ? 'Gemini API Key (Android Device)'
+                      : 'Gemini API Key (Optional Fallback)'}
                   </h3>
                 </div>
                 <p className="text-xs text-slate-400">
-                  J.A.R.V.I.S. works out of the box using the default server key. If credits run out, paste your own Gemini API key below—we verify it live before saving.
+                  {isAndroidNativeBridge
+                    ? 'Paste your personal Gemini API key below—J.A.R.V.I.S. verifies it live over Android HTTPS before saving it on your device.'
+                    : 'J.A.R.V.I.S. works out of the box using the default server key. If credits run out, paste your own Gemini API key below—we verify it live before saving.'}
                 </p>
               </div>
               <span
@@ -319,10 +333,16 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
                 className={`text-xs font-mono px-2.5 py-1 rounded-md border whitespace-nowrap ${
                   savedCustomKey
                     ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+                    : isAndroidNativeBridge
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-300'
                     : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                 }`}
               >
-                {savedCustomKey ? 'Custom Key Active' : 'Server Default'}
+                {savedCustomKey
+                  ? 'Custom Key Active'
+                  : isAndroidNativeBridge
+                  ? 'Key Required (APK)'
+                  : 'Server Default'}
               </span>
             </div>
 
@@ -390,7 +410,7 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
                         className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>Use Server Key</span>
+                        <span>{isAndroidNativeBridge ? 'Clear Key' : 'Use Server Key'}</span>
                       </button>
                     )}
                   </div>
@@ -400,9 +420,19 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                 <span>
                   Active source:{' '}
-                  <code className="font-mono text-sky-300">{maskApiKey(savedCustomKey)}</code>
+                  <code className="font-mono text-sky-300">
+                    {savedCustomKey
+                      ? maskApiKey(savedCustomKey)
+                      : isAndroidNativeBridge
+                      ? 'Not configured yet'
+                      : maskApiKey('')}
+                  </code>
                 </span>
-                <span>All requests still route through the J.A.R.V.I.S. server</span>
+                <span>
+                  {isAndroidNativeBridge
+                    ? 'Verified & executed via native Android HTTPS bridge'
+                    : 'All requests still route through the J.A.R.V.I.S. server'}
+                </span>
               </div>
 
               {keyFeedback && (

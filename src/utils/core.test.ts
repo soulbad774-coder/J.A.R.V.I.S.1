@@ -15,11 +15,17 @@ import { getNativeWakeServiceStatus } from './androidBridge';
 import { matchWakePhrase } from './wakeWordMatcher';
 import {
   buildJarvisChatPrompt,
+  callGeminiServer,
+  clearCustomApiKey,
   formatVerificationSummary,
+  isNativeAndroidGeminiBridgeAvailable,
   maskApiKey,
   parseSseEventLine,
+  saveCustomApiKey,
+  streamGeminiServer,
   toDisplayString,
   validateApiKeyFormat,
+  verifyGeminiApiKey,
 } from './geminiClient';
 import { sanitizeActivityLogs } from '../services/storage';
 import { extractAutoMemories, mergeLearnedMemories } from './memoryLearner';
@@ -344,4 +350,116 @@ test('memoryLearner: automatically extracts name, Kashmiri vocabulary, preferenc
   assert.equal(merged2.next.length, 3);
   assert.equal(merged2.added.length, 0);
 });
+
+test('geminiClient: native Android APK bridge verifies API keys and executes generate/stream without 503 offline errors', async () => {
+  const store = new Map<string, string>();
+  const mockWindow = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    },
+    JarvisAndroidBridge: {
+      hasNativeGeminiClient: () => true,
+      verifyGeminiKeyAsync: (requestId: string, apiKey: string) => {
+        queueMicrotask(() => {
+          const cb = (globalThis as unknown as { window?: { __jarvisOnNativeGeminiResult?: (id: string, json: string) => void } }).window?.__jarvisOnNativeGeminiResult;
+          if (apiKey === 'AIzaSyValidAndroidKey123456') {
+            cb?.(
+              requestId,
+              JSON.stringify({
+                ok: true,
+                verified: true,
+                mode: 'custom',
+                model: 'gemini-2.5-flash',
+                latencyMs: 420,
+                checks: {
+                  format: { ok: true, detail: 'Key format valid' },
+                  textModel: { ok: true, model: 'gemini-2.5-flash', latencyMs: 420 },
+                  liveVoice: { ok: true, detail: 'Native Android voice engine ready' },
+                },
+              })
+            );
+          } else {
+            cb?.(
+              requestId,
+              JSON.stringify({
+                ok: false,
+                verified: false,
+                mode: 'custom',
+                error: 'API key not valid. Please pass a valid API key.',
+              })
+            );
+          }
+        });
+        return true;
+      },
+      generateGeminiAsync: (requestId: string, _apiKey: string, payloadJson: string) => {
+        queueMicrotask(() => {
+          const parsed = JSON.parse(payloadJson) as { parts: Array<{ text?: string }> };
+          const cb = (globalThis as unknown as { window?: { __jarvisOnNativeGeminiResult?: (id: string, json: string) => void } }).window?.__jarvisOnNativeGeminiResult;
+          cb?.(
+            requestId,
+            JSON.stringify({
+              ok: true,
+              status: 200,
+              reply: `Android native reply for: ${parsed.parts[0]?.text ?? ''}`,
+              usage: { promptTokens: 15, outputTokens: 9 },
+            })
+          );
+        });
+        return true;
+      },
+    },
+  };
+
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { window?: unknown }).window = mockWindow;
+  try {
+    assert.equal(isNativeAndroidGeminiBridgeAvailable(), true);
+
+    // 1. Missing saved key gives clear guidance instead of 503
+    const emptyCheck = await verifyGeminiApiKey();
+    assert.equal(emptyCheck.ok, false);
+    assert.ok(emptyCheck.error?.includes('Paste your personal Gemini API key'));
+
+    // 2. Invalid key rejected cleanly via native bridge
+    const badCheck = await verifyGeminiApiKey('AIzaSyBadAndroidKey999999');
+    assert.equal(badCheck.ok, false);
+    assert.equal(badCheck.error, 'API key not valid. Please pass a valid API key.');
+
+    // 3. Valid key verified cleanly via native bridge
+    const goodCheck = await verifyGeminiApiKey('AIzaSyValidAndroidKey123456');
+    assert.equal(goodCheck.ok, true);
+    assert.equal(goodCheck.verified, true);
+    assert.equal(goodCheck.model, 'gemini-2.5-flash');
+    assert.equal(goodCheck.checks?.textModel.ok, true);
+
+    // 4. Saved key executes both callGeminiServer and streamGeminiServer through native bridge
+    saveCustomApiKey('AIzaSyValidAndroidKey123456');
+    const genRes = await callGeminiServer({ parts: [{ text: 'Hello APK' }] });
+    assert.equal(genRes.ok, true);
+    assert.equal(genRes.reply, 'Android native reply for: Hello APK');
+    assert.equal(genRes.usage?.outputTokens, 9);
+
+    let streamedText = '';
+    const streamRes = await streamGeminiServer({
+      parts: [{ text: 'Stream APK' }],
+      onChunk: (acc) => {
+        streamedText = acc;
+      },
+    });
+    assert.equal(streamRes.ok, true);
+    assert.equal(streamedText, 'Android native reply for: Stream APK');
+
+    clearCustomApiKey();
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as { window?: unknown }).window;
+    } else {
+      (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
 

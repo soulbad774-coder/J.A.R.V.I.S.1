@@ -1,0 +1,349 @@
+name: J.A.R.V.I.S. Android Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional GitHub Release tag (e.g. v1.1.0). Auto-generated if left blank.'
+        required: false
+        type: string
+        default: ''
+      publish_release:
+        description: 'Publish verified APK to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  build-verify-release:
+    name: Build, Verify & Release J.A.R.V.I.S. APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build bundled J.A.R.V.I.S. web app & sync Android assets
+        id: build_web_assets
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run lint
+          npm run build
+
+          if [ ! -f "dist/index.html" ]; then
+            echo "::error::Vite build did not produce dist/index.html."
+            exit 1
+          fi
+
+          rm -rf app/src/main/assets
+          mkdir -p app/src/main/assets
+          cp -r dist/. app/src/main/assets/
+
+          JS_COUNT=$(find app/src/main/assets -type f -name "*.js" | wc -l)
+          CSS_COUNT=$(find app/src/main/assets -type f -name "*.css" | wc -l)
+          if [ ! -f "app/src/main/assets/index.html" ] || [ "$JS_COUNT" -lt 1 ] || [ "$CSS_COUNT" -lt 1 ]; then
+            echo "::error::Bundled web assets incomplete in app/src/main/assets (JS: $JS_COUNT, CSS: $CSS_COUNT)."
+            exit 1
+          fi
+          echo "Bundled web assets ready in app/src/main/assets (index.html + $JS_COUNT JS + $CSS_COUNT CSS)."
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Android SDK (platform-tools only)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Detect compileSdk & buildToolsVersion and install matching SDK components
+        id: detect_sdk
+        run: |
+          set -euo pipefail
+          GRADLE_FILE=""
+          if [ -f "app/build.gradle.kts" ]; then
+            GRADLE_FILE="app/build.gradle.kts"
+          elif [ -f "app/build.gradle" ]; then
+            GRADLE_FILE="app/build.gradle"
+          else
+            echo "::error::Could not find app/build.gradle.kts or app/build.gradle."
+            exit 1
+          fi
+
+          COMPILE_SDK=$(grep -Eo 'compileSdk[[:space:]]*=*[[:space:]]*[0-9]+' "$GRADLE_FILE" | grep -Eo '[0-9]+' | head -n 1 || true)
+          COMPILE_SDK="${COMPILE_SDK:-35}"
+
+          BUILD_TOOLS=$(grep -Eo 'buildToolsVersion[[:space:]]*=*[[:space:]]*["'\''][0-9.]+["'\'']' "$GRADLE_FILE" | grep -Eo '[0-9.]+' | head -n 1 || true)
+          BUILD_TOOLS="${BUILD_TOOLS:-${COMPILE_SDK}.0.0}"
+
+          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=*[[:space:]]*["'\''][^"'\'']+["'\'']' "$GRADLE_FILE" | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/' | head -n 1 || true)
+          VERSION_NAME="${VERSION_NAME:-1.0.0}"
+
+          echo "Detected Gradle file: $GRADLE_FILE"
+          echo "Detected compileSdk: $COMPILE_SDK"
+          echo "Detected buildToolsVersion: $BUILD_TOOLS"
+          echo "Detected versionName: $VERSION_NAME"
+
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
+            echo "::error::Android SDK directory not found."
+            exit 1
+          fi
+
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;${BUILD_TOOLS}"
+
+          BUILD_TOOLS_DIR="${SDK_DIR}/build-tools/${BUILD_TOOLS}"
+          if [ ! -d "$BUILD_TOOLS_DIR" ]; then
+            BUILD_TOOLS_DIR=$(find "${SDK_DIR}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          fi
+
+          echo "BUILD_TOOLS_DIR=${BUILD_TOOLS_DIR}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "compile_sdk=${COMPILE_SDK}" >> "$GITHUB_OUTPUT"
+          echo "build_tools=${BUILD_TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Prepare Gradle command
+        run: |
+          set -euo pipefail
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+            ./gradlew --version
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+            gradle --version
+          fi
+
+      - name: Prepare release signing keystore (secrets or ephemeral CI fallback)
+        id: signing_setup
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/jarvis-release.jks"
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64}" ] && [ -n "${KEYSTORE_PASSWORD}" ] && [ -n "${KEY_PASSWORD}" ]; then
+            echo "Production signing secrets detected. Decoding release keystore..."
+            printf '%s' "${RELEASE_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_FILE}"
+
+            ALIAS="${SECRET_KEY_ALIAS:-upload}"
+            if ! keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${ALIAS}" >/dev/null 2>&1; then
+              DETECTED_ALIAS=$(keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" | awk -F',' '/PrivateKeyEntry/ {print $1; exit}')
+              if [ -n "${DETECTED_ALIAS}" ]; then
+                ALIAS="${DETECTED_ALIAS}"
+              fi
+            fi
+
+            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${ALIAS}"
+
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "STORE_PASS=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_PASS=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${ALIAS}" >> "$GITHUB_ENV"
+            echo "signing_mode=production-keystore" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release keystore secrets not set. Generating temporary RSA 2048 CI keystore (alias: upload)..."
+            TEMP_PASS=$(openssl rand -hex 16)
+            echo "::add-mask::${TEMP_PASS}"
+
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_FILE}" \
+              -storetype PKCS12 \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -alias upload \
+              -storepass "${TEMP_PASS}" \
+              -keypass "${TEMP_PASS}" \
+              -dname "CN=J.A.R.V.I.S., OU=Android CI, O=JARVIS OS, L=Mobile, ST=CI, C=US"
+
+            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${TEMP_PASS}" -alias upload
+
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+            echo "STORE_PASS=${TEMP_PASS}" >> "$GITHUB_ENV"
+            echo "KEY_PASS=${TEMP_PASS}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=upload" >> "$GITHUB_ENV"
+            echo "signing_mode=temporary-ci-keystore" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests & Android lint (:app:testDebugUnitTest :app:lintDebug)
+        id: test_and_lint
+        run: |
+          set -euo pipefail
+          ${GRADLE_CMD} :app:testDebugUnitTest :app:lintDebug --no-daemon --stacktrace
+
+      - name: Upload test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-Test-And-Lint-Reports
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+            app/build/reports/lint-results-*.html
+            app/build/reports/lint-results-*.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Build Release APK (:app:assembleRelease)
+        id: build_apk
+        run: |
+          set -euo pipefail
+          ${GRADLE_CMD} :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Align, verify signature, check web bundle & generate SHA-256 checksum
+        id: verify_apk
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          RAW_APK=$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::No release APK found under app/build/outputs/apk/release/."
+            exit 1
+          fi
+
+          mkdir -p dist-apk
+          APK_FILENAME="JARVIS-v${APP_VERSION_NAME}-build-${GITHUB_RUN_NUMBER}.apk"
+          FINAL_APK="dist-apk/${APK_FILENAME}"
+
+          if ! "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$RAW_APK" >/dev/null 2>&1; then
+            echo "Aligning and signing APK with apksigner..."
+            ALIGNED_APK="${RUNNER_TEMP}/jarvis-aligned.apk"
+            "${BUILD_TOOLS_DIR}/zipalign" -p -f 4 "$RAW_APK" "$ALIGNED_APK"
+            "${BUILD_TOOLS_DIR}/apksigner" sign \
+              --ks "${KEYSTORE_PATH}" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass "env:STORE_PASS" \
+              --key-pass "env:KEY_PASS" \
+              --out "$FINAL_APK" \
+              "$ALIGNED_APK"
+            rm -f "$ALIGNED_APK"
+          else
+            cp "$RAW_APK" "$FINAL_APK"
+          fi
+
+          echo "=== Verifying APK Signature ==="
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$FINAL_APK"
+
+          echo "=== Verifying Embedded Web Assets ==="
+          APK_ENTRIES=$(unzip -l "$FINAL_APK")
+          if ! echo "$APK_ENTRIES" | grep -q "assets/index.html"; then
+            echo "::error::APK is missing assets/index.html."
+            exit 1
+          fi
+          if ! echo "$APK_ENTRIES" | grep -qE "assets/assets/.*\.js"; then
+            echo "::error::APK is missing bundled JavaScript under assets/assets/*.js."
+            exit 1
+          fi
+          if ! echo "$APK_ENTRIES" | grep -qE "assets/assets/.*\.css"; then
+            echo "::error::APK is missing bundled CSS under assets/assets/*.css."
+            exit 1
+          fi
+
+          (cd dist-apk && sha256sum "${APK_FILENAME}" > "${APK_FILENAME}.sha256")
+          SHA256_VALUE=$(awk '{print $1}' "dist-apk/${APK_FILENAME}.sha256")
+          APK_SIZE=$(stat -c%s "$FINAL_APK")
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RESOLVED_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_RELEASE_TAG}" ]; then
+            RESOLVED_TAG="${INPUT_RELEASE_TAG}"
+          else
+            RESOLVED_TAG="v${APP_VERSION_NAME}-build.${GITHUB_RUN_NUMBER}"
+          fi
+
+          echo "apk_path=${FINAL_APK}" >> "$GITHUB_OUTPUT"
+          echo "sha256_path=dist-apk/${APK_FILENAME}.sha256" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256_VALUE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RESOLVED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Verified Release APK: ${FINAL_APK} (${APK_SIZE} bytes) | SHA-256: ${SHA256_VALUE}"
+
+      - name: Upload verified Release APK & SHA-256 artifact
+        id: upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-Android-Release-APK
+          path: |
+            ${{ steps.verify_apk.outputs.apk_path }}
+            ${{ steps.verify_apk.outputs.sha256_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        id: publish_release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.verify_apk.outputs.release_tag }}
+          name: "J.A.R.V.I.S. Android APK (${{ steps.verify_apk.outputs.release_tag }})"
+          make_latest: true
+          files: |
+            ${{ steps.verify_apk.outputs.apk_path }}
+            ${{ steps.verify_apk.outputs.sha256_path }}
+          body: |
+            ## J.A.R.V.I.S. Android Release APK (`${{ steps.verify_apk.outputs.release_tag }}`)
+
+            - **Application:** J.A.R.V.I.S. (`com.jarvis.os`)
+            - **Version:** `v${{ steps.detect_sdk.outputs.version_name }}` (Build #${{ github.run_number }})
+            - **Signing Mode:** `${{ steps.signing_setup.outputs.signing_mode }}`
+            - **APK File:** `${{ steps.verify_apk.outputs.apk_filename }}` (${{ steps.verify_apk.outputs.apk_size }} bytes)
+            - **SHA-256:** `${{ steps.verify_apk.outputs.sha256 }}`
+            - **Source Commit:** `${{ github.sha }}`
+
+            ### Install on Android (No PC Required)
+            1. Tap **`${{ steps.verify_apk.outputs.apk_filename }}`** under **Assets** below to download directly on your phone.
+            2. Open the downloaded `.apk` file and allow installation from your browser/file manager if prompted.
+            3. Grant Microphone, Camera, and Notification permissions when prompted, and optionally enter your backend **Server URL** in **Settings** for full cloud AI features.
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/jarvis-release.jks" "${RUNNER_TEMP}/jarvis-aligned.apk"
+
+      - name: Write workflow summary
+        if: always()
+        run: |
+          {
+            echo "## J.A.R.V.I.S. Android Release APK Summary"
+            echo ""
+            echo "| Stage | Status | Details |"
+            echo "| --- | --- | --- |"
+            echo "| Web Bundle & Assets | \`${{ steps.build_web_assets.outcome }}\` | Synced into \`app/src/main/assets/\` |"
+            echo "| Android SDK | \`${{ steps.detect_sdk.outcome }}\` | \`compileSdk=${{ steps.detect_sdk.outputs.compile_sdk }}\`, \`buildTools=${{ steps.detect_sdk.outputs.build_tools }}\` |"
+            echo "| Keystore Signing | \`${{ steps.signing_setup.outcome }}\` | Mode: \`${{ steps.signing_setup.outputs.signing_mode }}\` |"
+            echo "| Unit Tests & Lint | \`${{ steps.test_and_lint.outcome }}\` | Reports uploaded as \`JARVIS-Test-And-Lint-Reports\` |"
+            echo "| Release APK & Verify | \`${{ steps.verify_apk.outcome }}\` | \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (\`${{ steps.verify_apk.outputs.sha256 || 'N/A' }}\`) |"
+            echo "| Artifact Upload | \`${{ steps.upload_artifact.outcome }}\` | Artifact: \`JARVIS-Android-Release-APK\` |"
+            echo "| GitHub Release | \`${{ steps.publish_release.outcome }}\` | Tag: \`${{ steps.verify_apk.outputs.release_tag || 'N/A' }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -4,12 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Optional GitHub Release tag (e.g. v1.1.0). Auto-generated if left blank.'
+        description: 'Optional GitHub Release tag (e.g. v1.3.0). Auto-generated if left blank.'
         required: false
         type: string
         default: ''
+      release_branch:
+        description: 'Designated repository branch to publish release metadata & checksums'
+        required: false
+        type: string
+        default: 'releases'
       publish_release:
-        description: 'Publish verified APK to GitHub Releases'
+        description: 'Publish verified signed APK to GitHub Releases & designated release branch'
         required: false
         type: boolean
         default: true
@@ -17,8 +22,20 @@ on:
     branches:
       - main
       - master
+      - 'release/*'
     tags:
       - 'v*'
+    paths-ignore:
+      - 'releases/**'
+  pull_request:
+    branches:
+      - main
+      - master
+      - 'release/*'
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -26,34 +43,33 @@ permissions:
 
 jobs:
   build-verify-release:
-    name: Build, Verify & Release J.A.R.V.I.S. APK
+    name: Build, Verify & Release Signed J.A.R.V.I.S. APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Configure Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Build bundled J.A.R.V.I.S. web app & sync Android assets
+      - name: Validate source code, run unit tests & package Android web assets
         id: build_web_assets
         run: |
           set -euo pipefail
           npm install --no-audit --no-fund
           npm run lint
-          npm run build
+          npm run test
+          npm run sync:android
 
           if [ ! -f "dist/index.html" ]; then
             echo "::error::Vite build did not produce dist/index.html."
             exit 1
           fi
-
-          rm -rf app/src/main/assets
-          mkdir -p app/src/main/assets
-          cp -r dist/. app/src/main/assets/
 
           JS_COUNT=$(find app/src/main/assets -type f -name "*.js" | wc -l)
           CSS_COUNT=$(find app/src/main/assets -type f -name "*.css" | wc -l)
@@ -61,7 +77,24 @@ jobs:
             echo "::error::Bundled web assets incomplete in app/src/main/assets (JS: $JS_COUNT, CSS: $CSS_COUNT)."
             exit 1
           fi
-          echo "Bundled web assets ready in app/src/main/assets (index.html + $JS_COUNT JS + $CSS_COUNT CSS)."
+
+          # Verify required runtime permissions are declared in AndroidManifest.xml before compiling
+          for perm in \
+            android.permission.CAMERA \
+            android.permission.RECORD_AUDIO \
+            android.permission.ACCESS_FINE_LOCATION \
+            android.permission.READ_CONTACTS \
+            android.permission.READ_MEDIA_IMAGES \
+            android.permission.POST_NOTIFICATIONS; do
+            if ! grep -q "$perm" app/src/main/AndroidManifest.xml; then
+              echo "::error::AndroidManifest.xml is missing required permission: $perm"
+              exit 1
+            fi
+          done
+
+          echo "js_count=${JS_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "css_count=${CSS_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "Validated & packaged web assets into app/src/main/assets (index.html + $JS_COUNT JS + $CSS_COUNT CSS)."
 
       - name: Set up JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -94,8 +127,8 @@ jobs:
           BUILD_TOOLS=$(grep -Eo 'buildToolsVersion[[:space:]]*=*[[:space:]]*["'\''][0-9.]+["'\'']' "$GRADLE_FILE" | grep -Eo '[0-9.]+' | head -n 1 || true)
           BUILD_TOOLS="${BUILD_TOOLS:-${COMPILE_SDK}.0.0}"
 
-          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=*[[:space:]]*["'\''][^"'\'']+["'\'']' "$GRADLE_FILE" | sed -E 's/.*["'\'']([^"'\'']+)["'\''].*/\1/' | head -n 1 || true)
-          VERSION_NAME="${VERSION_NAME:-1.0.0}"
+          VERSION_NAME=$(grep -Eo 'versionName[[:space:]]*=.*"[0-9]+\.[0-9]+\.[0-9]+[^"]*"' "$GRADLE_FILE" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+[^"]*' | head -n 1 || true)
+          VERSION_NAME="${VERSION_NAME:-1.3.0}"
 
           echo "Detected Gradle file: $GRADLE_FILE"
           echo "Detected compileSdk: $COMPILE_SDK"
@@ -162,7 +195,7 @@ jobs:
               fi
             fi
 
-            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${ALIAS}"
+            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${ALIAS}" >/dev/null
 
             echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
             echo "STORE_PASS=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
@@ -185,7 +218,7 @@ jobs:
               -keypass "${TEMP_PASS}" \
               -dname "CN=J.A.R.V.I.S., OU=Android CI, O=JARVIS OS, L=Mobile, ST=CI, C=US"
 
-            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${TEMP_PASS}" -alias upload
+            keytool -list -keystore "${KEYSTORE_FILE}" -storepass "${TEMP_PASS}" -alias upload >/dev/null
 
             echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
             echo "STORE_PASS=${TEMP_PASS}" >> "$GITHUB_ENV"
@@ -194,7 +227,7 @@ jobs:
             echo "signing_mode=temporary-ci-keystore" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run unit tests & Android lint (:app:testDebugUnitTest :app:lintDebug)
+      - name: Run Android automated build verification (:app:testDebugUnitTest :app:lintDebug)
         id: test_and_lint
         run: |
           set -euo pipefail
@@ -213,16 +246,18 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Build Release APK (:app:assembleRelease)
+      - name: Build Signed Release APK (:app:assembleRelease)
         id: build_apk
         run: |
           set -euo pipefail
           ${GRADLE_CMD} :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Align, verify signature, check web bundle & generate SHA-256 checksum
+      - name: Align, verify signature, inspect APK permissions & assets, and build release manifest
         id: verify_apk
         env:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_RELEASE_BRANCH: ${{ inputs.release_branch }}
+          SIGNING_MODE: ${{ steps.signing_setup.outputs.signing_mode }}
         run: |
           set -euo pipefail
           RAW_APK=$(find app/build/outputs/apk/release -maxdepth 2 -type f -name "*.apk" | sort | head -n 1 || true)
@@ -235,6 +270,7 @@ jobs:
           APK_FILENAME="JARVIS-v${APP_VERSION_NAME}-build-${GITHUB_RUN_NUMBER}.apk"
           FINAL_APK="dist-apk/${APK_FILENAME}"
 
+          # Ensure APK is zipaligned and signed with the configured release keystore
           if ! "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$RAW_APK" >/dev/null 2>&1; then
             echo "Aligning and signing APK with apksigner..."
             ALIGNED_APK="${RUNNER_TEMP}/jarvis-aligned.apk"
@@ -251,10 +287,30 @@ jobs:
             cp "$RAW_APK" "$FINAL_APK"
           fi
 
-          echo "=== Verifying APK Signature ==="
-          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose "$FINAL_APK"
+          echo "=== Verifying APK Alignment ==="
+          "${BUILD_TOOLS_DIR}/zipalign" -c -v 4 "$FINAL_APK" | tail -n 5
 
-          echo "=== Verifying Embedded Web Assets ==="
+          echo "=== Verifying APK Signature ==="
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$FINAL_APK"
+
+          echo "=== Verifying Compiled APK Permissions ==="
+          if [ -x "${BUILD_TOOLS_DIR}/aapt2" ]; then
+            APK_PERMS=$("${BUILD_TOOLS_DIR}/aapt2" dump permissions "$FINAL_APK")
+            echo "$APK_PERMS"
+            for perm in \
+              android.permission.CAMERA \
+              android.permission.RECORD_AUDIO \
+              android.permission.ACCESS_FINE_LOCATION \
+              android.permission.READ_CONTACTS \
+              android.permission.POST_NOTIFICATIONS; do
+              if ! echo "$APK_PERMS" | grep -q "$perm"; then
+                echo "::error::Compiled APK is missing declared permission: $perm"
+                exit 1
+              fi
+            done
+          fi
+
+          echo "=== Verifying Embedded Web Assets Inside APK ==="
           APK_ENTRIES=$(unzip -l "$FINAL_APK")
           if ! echo "$APK_ENTRIES" | grep -q "assets/index.html"; then
             echo "::error::APK is missing assets/index.html."
@@ -269,10 +325,12 @@ jobs:
             exit 1
           fi
 
+          # Generate SHA-256 checksum
           (cd dist-apk && sha256sum "${APK_FILENAME}" > "${APK_FILENAME}.sha256")
           SHA256_VALUE=$(awk '{print $1}' "dist-apk/${APK_FILENAME}.sha256")
           APK_SIZE=$(stat -c%s "$FINAL_APK")
 
+          # Resolve Release Tag & Designated Release Branch
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             RESOLVED_TAG="${GITHUB_REF_NAME}"
           elif [ -n "${INPUT_RELEASE_TAG}" ]; then
@@ -281,15 +339,40 @@ jobs:
             RESOLVED_TAG="v${APP_VERSION_NAME}-build.${GITHUB_RUN_NUMBER}"
           fi
 
+          RELEASE_BRANCH="${INPUT_RELEASE_BRANCH:-releases}"
+          RELEASE_MANIFEST="dist-apk/release-manifest.json"
+          BUILT_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          cat > "${RELEASE_MANIFEST}" <<EOF
+          {
+            "application": "J.A.R.V.I.S.",
+            "packageId": "com.jarvis.os",
+            "version": "${APP_VERSION_NAME}",
+            "buildNumber": ${GITHUB_RUN_NUMBER},
+            "releaseTag": "${RESOLVED_TAG}",
+            "releaseBranch": "${RELEASE_BRANCH}",
+            "sourceRef": "${GITHUB_REF_NAME}",
+            "commitSha": "${GITHUB_SHA}",
+            "signingMode": "${SIGNING_MODE}",
+            "apkFilename": "${APK_FILENAME}",
+            "apkSizeBytes": ${APK_SIZE},
+            "sha256": "${SHA256_VALUE}",
+            "builtAtUtc": "${BUILT_AT}",
+            "releaseUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RESOLVED_TAG}"
+          }
+          EOF
+
           echo "apk_path=${FINAL_APK}" >> "$GITHUB_OUTPUT"
           echo "sha256_path=dist-apk/${APK_FILENAME}.sha256" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=${RELEASE_MANIFEST}" >> "$GITHUB_OUTPUT"
           echo "apk_filename=${APK_FILENAME}" >> "$GITHUB_OUTPUT"
           echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
           echo "sha256=${SHA256_VALUE}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${RESOLVED_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_branch=${RELEASE_BRANCH}" >> "$GITHUB_OUTPUT"
           echo "Verified Release APK: ${FINAL_APK} (${APK_SIZE} bytes) | SHA-256: ${SHA256_VALUE}"
 
-      - name: Upload verified Release APK & SHA-256 artifact
+      - name: Upload verified Signed APK, SHA-256 & Release Manifest artifact
         id: upload_artifact
         uses: actions/upload-artifact@v4
         with:
@@ -297,22 +380,25 @@ jobs:
           path: |
             ${{ steps.verify_apk.outputs.apk_path }}
             ${{ steps.verify_apk.outputs.sha256_path }}
+            ${{ steps.verify_apk.outputs.manifest_path }}
           if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub Release
         id: publish_release
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.verify_apk.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           name: "J.A.R.V.I.S. Android APK (${{ steps.verify_apk.outputs.release_tag }})"
           make_latest: true
           files: |
             ${{ steps.verify_apk.outputs.apk_path }}
             ${{ steps.verify_apk.outputs.sha256_path }}
+            ${{ steps.verify_apk.outputs.manifest_path }}
           body: |
-            ## J.A.R.V.I.S. Android Release APK (`${{ steps.verify_apk.outputs.release_tag }}`)
+            ## J.A.R.V.I.S. Android Signed Release APK (`${{ steps.verify_apk.outputs.release_tag }}`)
 
             - **Application:** J.A.R.V.I.S. (`com.jarvis.os`)
             - **Version:** `v${{ steps.detect_sdk.outputs.version_name }}` (Build #${{ github.run_number }})
@@ -320,11 +406,72 @@ jobs:
             - **APK File:** `${{ steps.verify_apk.outputs.apk_filename }}` (${{ steps.verify_apk.outputs.apk_size }} bytes)
             - **SHA-256:** `${{ steps.verify_apk.outputs.sha256 }}`
             - **Source Commit:** `${{ github.sha }}`
+            - **Release Branch:** `${{ steps.verify_apk.outputs.release_branch }}`
 
-            ### Install on Android (No PC Required)
-            1. Tap **`${{ steps.verify_apk.outputs.apk_filename }}`** under **Assets** below to download directly on your phone.
-            2. Open the downloaded `.apk` file and allow installation from your browser/file manager if prompted.
-            3. Grant Microphone, Camera, and Notification permissions when prompted, and optionally enter your backend **Server URL** in **Settings** for full cloud AI features.
+            ### Install on Android
+            1. Download **`${{ steps.verify_apk.outputs.apk_filename }}`** from **Assets** below.
+            2. Open the `.apk` and allow installation from your browser or file manager if prompted.
+            3. Grant Microphone, Camera, Storage, Location, Contacts, and Notification permissions when prompted on launch (manageable anytime in Android App Settings).
+            4. J.A.R.V.I.S. works out of the box, and you can also paste and live-verify a personal Gemini API key in **Settings**.
+
+      - name: Publish release metadata & checksums to designated repository branch
+        id: publish_branch
+        if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true))
+        env:
+          TARGET_BRANCH: ${{ steps.verify_apk.outputs.release_branch }}
+          RELEASE_TAG: ${{ steps.verify_apk.outputs.release_tag }}
+          APK_FILENAME: ${{ steps.verify_apk.outputs.apk_filename }}
+          APK_SIZE: ${{ steps.verify_apk.outputs.apk_size }}
+          SHA256_VALUE: ${{ steps.verify_apk.outputs.sha256 }}
+          MANIFEST_PATH: ${{ steps.verify_apk.outputs.manifest_path }}
+          SHA256_PATH: ${{ steps.verify_apk.outputs.sha256_path }}
+        run: |
+          set -euo pipefail
+          # Validate safe branch name
+          if ! echo "${TARGET_BRANCH}" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::Invalid target release branch name: ${TARGET_BRANCH}"
+            exit 1
+          fi
+
+          WORK_DIR="${RUNNER_TEMP}/release-branch-worktree"
+          rm -rf "${WORK_DIR}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "${TARGET_BRANCH}" >/dev/null 2>&1; then
+            git fetch origin "${TARGET_BRANCH}"
+            git worktree add "${WORK_DIR}" "origin/${TARGET_BRANCH}"
+            (cd "${WORK_DIR}" && git checkout -B "${TARGET_BRANCH}")
+          else
+            git worktree add --orphan -b "${TARGET_BRANCH}" "${WORK_DIR}"
+          fi
+
+          mkdir -p "${WORK_DIR}/releases"
+          cp "${MANIFEST_PATH}" "${WORK_DIR}/releases/latest.json"
+          cp "${SHA256_PATH}" "${WORK_DIR}/releases/latest.sha256"
+          cat > "${WORK_DIR}/releases/RELEASE_NOTES.md" <<EOF
+          # J.A.R.V.I.S. Latest Release (\`${RELEASE_TAG}\`)
+
+          - **APK:** \`${APK_FILENAME}\` (${APK_SIZE} bytes)
+          - **SHA-256:** \`${SHA256_VALUE}\`
+          - **Source Commit:** \`${GITHUB_SHA}\`
+          - **Download:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}
+          EOF
+
+          (
+            cd "${WORK_DIR}"
+            git add releases/latest.json releases/latest.sha256 releases/RELEASE_NOTES.md
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): publish ${RELEASE_TAG} metadata [skip ci]"
+              git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+              echo "Published release metadata to branch '${TARGET_BRANCH}'."
+            else
+              echo "Release branch '${TARGET_BRANCH}' is already up to date."
+            fi
+          )
+
+          git worktree remove --force "${WORK_DIR}" || rm -rf "${WORK_DIR}"
 
       - name: Clean up temporary keystore
         if: always()
@@ -339,11 +486,12 @@ jobs:
             echo ""
             echo "| Stage | Status | Details |"
             echo "| --- | --- | --- |"
-            echo "| Web Bundle & Assets | \`${{ steps.build_web_assets.outcome }}\` | Synced into \`app/src/main/assets/\` |"
+            echo "| Web Lint, Tests & Assets | \`${{ steps.build_web_assets.outcome }}\` | Synced into \`app/src/main/assets/\` |"
             echo "| Android SDK | \`${{ steps.detect_sdk.outcome }}\` | \`compileSdk=${{ steps.detect_sdk.outputs.compile_sdk }}\`, \`buildTools=${{ steps.detect_sdk.outputs.build_tools }}\` |"
             echo "| Keystore Signing | \`${{ steps.signing_setup.outcome }}\` | Mode: \`${{ steps.signing_setup.outputs.signing_mode }}\` |"
-            echo "| Unit Tests & Lint | \`${{ steps.test_and_lint.outcome }}\` | Reports uploaded as \`JARVIS-Test-And-Lint-Reports\` |"
-            echo "| Release APK & Verify | \`${{ steps.verify_apk.outcome }}\` | \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (\`${{ steps.verify_apk.outputs.sha256 || 'N/A' }}\`) |"
+            echo "| Android Unit Tests & Lint | \`${{ steps.test_and_lint.outcome }}\` | Reports uploaded as \`JARVIS-Test-And-Lint-Reports\` |"
+            echo "| Signed APK & Verification | \`${{ steps.verify_apk.outcome }}\` | \`${{ steps.verify_apk.outputs.apk_filename || 'N/A' }}\` (\`${{ steps.verify_apk.outputs.sha256 || 'N/A' }}\`) |"
             echo "| Artifact Upload | \`${{ steps.upload_artifact.outcome }}\` | Artifact: \`JARVIS-Android-Release-APK\` |"
             echo "| GitHub Release | \`${{ steps.publish_release.outcome }}\` | Tag: \`${{ steps.verify_apk.outputs.release_tag || 'N/A' }}\` |"
+            echo "| Release Branch Publish | \`${{ steps.publish_branch.outcome }}\` | Branch: \`${{ steps.verify_apk.outputs.release_branch || 'N/A' }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

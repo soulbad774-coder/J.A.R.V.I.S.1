@@ -76,10 +76,12 @@ import {
   NativeWakeServiceStatus,
 } from './utils/androidBridge';
 import {
-  fetchApiJson,
-  getSavedServerUrl,
-  saveServerUrl,
-} from './utils/serverConfig';
+  buildJarvisChatPrompt,
+  callGeminiServer,
+  checkServerHealth,
+  streamGeminiServer,
+  toDisplayString,
+} from './utils/geminiClient';
 import { CommandHub } from './components/CommandHub';
 import { VoiceStudio } from './components/VoiceStudio';
 import { MarketplaceHub } from './components/MarketplaceHub';
@@ -162,8 +164,7 @@ export default function App() {
     backgroundCapable: false,
     detail: 'Ready. Enable "Hey Jarvis" to initialize hands-free standby monitoring.',
   });
-  const [serverHealthy, setServerHealthy] = useState<boolean | null>(null);
-  const [serverUrl, setServerUrl] = useState<string>(() => getSavedServerUrl());
+  const [serverHealthy, setServerHealthy] = useState<boolean>(true);
 
   // Connected Accounts State (Real Google Workspace 1P + Real 3P OAuth)
   const [googleAccounts, setGoogleAccounts] = useState<GoogleConnectedAccount[]>(() =>
@@ -224,7 +225,6 @@ export default function App() {
   const wakeWasActiveBeforeLiveRef = useRef(false);
   const activeLanguageRef = useRef<DetectedLanguage>(LANGUAGE_PROFILES.en);
   const voiceSettingsRef = useRef(voiceSettings);
-  const serverHealthyRef = useRef<boolean | null>(serverHealthy);
   const lastAssistantReplyRef = useRef(messages[0].text);
   const liveOutputBufferRef = useRef('');
   const handleSendCommandRef = useRef<
@@ -236,8 +236,16 @@ export default function App() {
   }, [voiceSettings]);
 
   useEffect(() => {
-    serverHealthyRef.current = serverHealthy;
-  }, [serverHealthy]);
+    let active = true;
+    void checkServerHealth().then((health) => {
+      if (active) {
+        setServerHealthy(health.ok);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     activeLanguageRef.current = activeLanguage;
@@ -257,14 +265,16 @@ export default function App() {
       detail: string,
       outcome: ActivityLogEntry['outcome']
     ) => {
+      const safeAction = toDisplayString(action, 'Event');
+      const safeDetail = toDisplayString(detail, '');
       setActivityLogs((prev) => {
         const next: ActivityLogEntry[] = [
           {
             id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             timestamp: nowClock(),
             category,
-            action,
-            detail,
+            action: safeAction,
+            detail: safeDetail,
             outcome,
           },
           ...prev,
@@ -323,13 +333,15 @@ export default function App() {
   }, [refreshOAuthOverview]);
 
   const pushMessage = useCallback((msg: Omit<ChatMessage, 'id' | 'timestamp'>) => {
+    const safeText = toDisplayString(msg.text, '');
     if (msg.role === 'assistant') {
-      lastAssistantReplyRef.current = msg.text;
+      lastAssistantReplyRef.current = safeText;
     }
     setMessages((prev) => [
       ...prev.slice(-40),
       {
         ...msg,
+        text: safeText,
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         timestamp: nowClock(),
       },
@@ -383,8 +395,7 @@ export default function App() {
                 : cur
             );
           },
-          lang,
-          serverHealthyRef.current === true
+          lang
         );
       } finally {
         if (wakeActiveRef.current && !window.JarvisAndroidBridge) {
@@ -466,31 +477,9 @@ export default function App() {
     };
   }, [appendActivity, pushMessage, speakIfDesired]);
 
-  const probeServerHealth = useCallback(async (targetUrl?: string) => {
-    const res = await fetchApiJson<{ intelligenceReady?: boolean }>('/api/health', {
-      timeoutMs: 7000,
-      overrideBaseUrl: targetUrl !== undefined ? targetUrl : serverUrl,
-      cache: 'no-store',
-    });
-    const healthy = Boolean(res.ok && res.data?.intelligenceReady);
-    setServerHealthy(healthy);
-    return healthy;
-  }, [serverUrl]);
-
-  // Probe server health and device capabilities on mount & whenever serverUrl changes
+  // Probe device capabilities on mount (pure frontend — no backend health polling)
   useEffect(() => {
     let active = true;
-    fetchApiJson<{ intelligenceReady?: boolean }>('/api/health', {
-      timeoutMs: 7000,
-      overrideBaseUrl: serverUrl,
-      cache: 'no-store',
-    })
-      .then((res) => {
-        if (active) setServerHealthy(Boolean(res.ok && res.data?.intelligenceReady));
-      })
-      .catch(() => {
-        if (active) setServerHealthy(false);
-      });
 
     const refreshEnv = () => {
       detectDeviceEnvironment().then((snap) => {
@@ -981,14 +970,14 @@ export default function App() {
         },
       },
       {
-        useServerStream: serverHealthy === true,
         languageBcp47: activeLanguageRef.current.bcp47,
+        languageLabel: activeLanguageRef.current.label,
         onLocalCommand: (spoken) => {
           void handleSendCommandRef.current(spoken, 'voice');
         },
       }
     );
-  }, [appendActivity, liveConnected, pushMessage, security.microphoneAllowed, serverHealthy]);
+  }, [appendActivity, liveConnected, pushMessage, security.microphoneAllowed]);
 
   const handleRunRoutine = useCallback(
     (routine: RoutineItem) => {
@@ -1395,286 +1384,119 @@ export default function App() {
         return;
       }
 
-      // Honest standalone offline limitation notice (zero API-key requests, zero fake AI responses)
-      if (serverHealthy === false) {
-        incrementLocalCommandCount();
-        const honestNotice =
-          parsed.detectedLanguage.code === 'ks'
-            ? 'Janaab, J.A.R.V.I.S. chhu woni offline mode manz — cloud AI server connected chhu ne. Settings manz Server URL dith hekiv cloud Kashmiri conversation start karith. Local waqt, tareekh, Kashmiri alfaaz yaad thavun, auto-memory, te mobile camera woni ti kaam karan chhi.'
-            : parsed.detectedLanguage.code === 'hi'
-            ? 'सर, J.A.R.V.I.S. अभी स्टैंडअलोन ऑफ़लाइन APK मोड में चल रहा है — इस समय कोई क्लाउड AI सर्वर जुड़ा नहीं है। Settings में Server URL जोड़कर क्लाउड AI शुरू करें। समय, तारीख, टास्क बनाना, डिवाइस स्टेटस, नेविगेशन, ऑटो-मेमोरी और कैमरा बिना किसी API key के काम कर रहे हैं।'
-            : parsed.detectedLanguage.code === 'ur'
-            ? 'سر، J.A.R.V.I.S. اس وقت سٹینڈ الون آف لائن APK موڈ میں چل رہا ہے — فی الحال کوئی کلاؤڈ AI سرور منسلک نہیں ہے۔ Settings میں Server URL درج کر کے کلاؤڈ AI جوڑیں۔ وقت، تاریخ، ٹاسک بنانا، ڈیوائس سٹیٹس، آٹو میموری اور کیمرہ بغیر کسی API key کے فعال ہیں۔'
-            : parsed.detectedLanguage.code === 'hinglish'
-            ? 'Sir, J.A.R.V.I.S. abhi standalone offline APK mode mein chal raha hai — koi cloud AI backend connected nahi hai. Settings mein Server URL daal kar connect kar sakte hain. Time, date, task creation, auto-memory, Kashmiri vocabulary learning, device status, aur camera bina kisi API key ke kaam kar rahe hain.'
-            : 'J.A.R.V.I.S. is running in standalone offline mode with no cloud AI server connected. Enter your Server URL in Settings to enable full cloud AI answers (no API key required). Local commands — Kashmiri learning, auto-memory, time, date, tasks, camera, device status, and Android voice/wake-word — are active now.';
-        pushMessage({ role: 'assistant', text: honestNotice, source: 'local' });
-        setAssistantState(liveConnected || wakeActiveRef.current ? 'LISTENING' : 'IDLE');
-        void speakIfDesired(honestNotice, source === 'voice', parsed.detectedLanguage, false);
-        return;
-      }
-
-      // 2. Dispatch to J.A.R.V.I.S. AI Intelligence Engine (only when connected to authorized backend)
+      // 2. Call server-side Gemini streaming API (/api/gemini/stream) with /api/gemini/generate fallback
       setAssistantState('THINKING');
-      setLiveStatusDetail('Processing request via J.A.R.V.I.S. Core...');
+      setLiveStatusDetail('Streaming response from J.A.R.V.I.S. server...');
       if (wakeActiveRef.current && !window.JarvisAndroidBridge) {
         wakeEngineRef.current?.markProcessing();
       }
 
+      const streamMsgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let streamBubbleAdded = false;
+
       try {
         const recentHistory = messages
           .filter((m) => m.role === 'user' || m.role === 'assistant')
-          .slice(-8)
+          .slice(-6)
           .map((m) => ({ role: m.role, text: m.text }));
 
         const activeMemories =
           !security.privacyMode && security.memoryEnabled
-            ? memories.slice(0, 16).map((m) => ({
+            ? memories.slice(0, 12).map((m) => ({
                 title: m.title,
                 content: m.content,
                 project: m.project,
               }))
             : [];
 
-        const res = await fetchApiJson<{
-          reply?: string;
-          error?: string;
-          executedTools?: ChatToolRecord[];
-          usage?: { promptTokens?: number; outputTokens?: number };
-          detectedLanguage?: DetectedLanguage;
-        }>('/api/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: parsed.remainingPrompt || trimmed,
-            history: recentHistory,
-            persona: voiceSettingsRef.current.persona,
-            memories: activeMemories,
-            connectedServices: buildConnectedServicesContext(),
-            isVoiceMode: source === 'voice',
-            preferredLanguage: preferredLanguage?.code,
-          }),
-          timeoutMs: 25000,
+        const promptText = buildJarvisChatPrompt({
+          message: parsed.remainingPrompt || trimmed,
+          persona: voiceSettingsRef.current.persona,
+          languageLabel: activeLanguageRef.current.label,
+          languageCode: activeLanguageRef.current.code,
+          isVoiceMode: source === 'voice',
+          memories: activeMemories,
+          history: recentHistory,
         });
 
-        const data = res.data ?? {};
-        if (!res.ok) {
+        let res = await streamGeminiServer({
+          parts: [{ text: promptText }],
+          timeoutMs: 60000,
+          onChunk: (accumulated) => {
+            const safeAccum = toDisplayString(accumulated, '');
+            if (!safeAccum) return;
+            if (!streamBubbleAdded) {
+              streamBubbleAdded = true;
+              setMessages((prev) => [
+                ...prev.slice(-40),
+                {
+                  id: streamMsgId,
+                  role: 'assistant',
+                  text: safeAccum,
+                  timestamp: nowClock(),
+                  source: source === 'voice' ? 'voice' : 'text',
+                },
+              ]);
+            } else {
+              setMessages((prev) =>
+                prev.map((m) => (m.id === streamMsgId ? { ...m, text: safeAccum } : m))
+              );
+            }
+          },
+        });
+
+        // Fall back to non-streaming /api/gemini/generate if SSE stream failed before emitting text
+        if (!res.ok && !streamBubbleAdded && res.status !== 503 && res.status !== 400) {
+          res = await callGeminiServer({
+            parts: [{ text: promptText }],
+            timeoutMs: 45000,
+          });
+        }
+
+        if (!res.ok || !res.reply) {
+          const errText = toDisplayString(res.error, 'Server request failed.');
           setAssistantState('ERROR');
-          const errText = res.error ?? 'Intelligence engine returned an error.';
           setLiveStatusDetail(errText);
-          pushMessage({ role: 'system', text: `Error: ${errText}`, source: 'local' });
-          appendActivity('ai', 'Command Failed', errText, 'error');
+          pushMessage({ role: 'system', text: `API Error: ${errText}`, source: 'local' });
+          appendActivity('ai', 'Gemini API Failed', errText, 'error');
           if (wakeActiveRef.current && !window.JarvisAndroidBridge) {
             wakeEngineRef.current?.returnToStandby();
           }
           return;
         }
 
-        // Apply local tools and route connected external automation tools
-        if (Array.isArray(data.executedTools) && data.executedTools.length > 0) {
-          setAssistantState('EXECUTING');
-          for (const tool of data.executedTools) {
-            if (tool.name === 'create_task' && tool.args?.title) {
-              const title = String(tool.args.title);
-              const description = String(tool.args.description ?? 'Created via J.A.R.V.I.S. command.');
-              const priority = (['low', 'medium', 'high'].includes(String(tool.args.priority))
-                ? String(tool.args.priority)
-                : 'medium') as 'low' | 'medium' | 'high';
-              const checkpoints = [
-                { id: `cp-${Date.now()}-1`, label: 'Review scope & requirements', completed: false },
-                { id: `cp-${Date.now()}-2`, label: 'Execute primary objective', completed: false },
-                { id: `cp-${Date.now()}-3`, label: 'Verify final outcome', completed: false },
-              ];
-              const createdTask: TaskItem = {
-                id: `task-${Date.now()}`,
-                title,
-                description,
-                priority,
-                status: 'queued',
-                progress: computeTaskProgress(checkpoints),
-                checkpoints,
-                logs: [`[${nowClock()}] Queued via J.A.R.V.I.S. command.`],
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              };
-              setTasks((prev) => {
-                const next = [createdTask, ...prev];
-                jarvisStorage.saveTasks(next);
-                return next;
-              });
-              appendActivity('tool', 'Task Created', title, 'success');
-            } else if (tool.name === 'save_memory' && tool.args?.title && tool.args?.content) {
-              const createdMem: MemoryEntry = {
-                id: `mem-${Date.now()}`,
-                title: String(tool.args.title),
-                content: String(tool.args.content),
-                project: String(tool.args.project ?? 'Personal'),
-                category: 'project',
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              };
-              setMemories((prev) => {
-                const next = [createdMem, ...prev];
-                jarvisStorage.saveMemories(next);
-                return next;
-              });
-              appendActivity('tool', 'Memory Stored', createdMem.title, 'success');
-            } else if (tool.name === 'create_routine' && tool.args?.name) {
-              const createdRoutine: RoutineItem = {
-                id: `routine-${Date.now()}`,
-                name: String(tool.args.name),
-                trigger: String(tool.args.trigger ?? 'Manual'),
-                schedule: 'Custom trigger',
-                condition: 'Anytime',
-                actions: Array.isArray(tool.args.actions)
-                  ? tool.args.actions.map(String)
-                  : ['Execute routine'],
-                enabled: true,
-                lastRunAt: null,
-                runCount: 0,
-              };
-              setRoutines((prev) => {
-                const next = [createdRoutine, ...prev];
-                jarvisStorage.saveRoutines(next);
-                return next;
-              });
-              appendActivity('tool', 'Routine Created', createdRoutine.name, 'success');
-            } else if (tool.name === 'navigate_module' && tool.args?.module) {
-              setActiveModule(tool.args.module as ModuleId);
-            } else if (tool.name === 'view_surroundings') {
-              const facing = tool.args?.facing === 'user' ? 'user' : 'environment';
-              const prompt = String(
-                tool.args?.prompt ??
-                  'Describe the user surroundings clearly: objects, people, environment, text signs, and key details.'
-              );
-              setActiveModule('files');
-              setSurroundingsRequest({
-                id: Date.now(),
-                prompt,
-                facing,
-              });
-              appendActivity('files', 'Surroundings Camera Activated', prompt.slice(0, 80), 'info');
-            } else if (tool.status === 'pending_confirmation' && tool.args) {
-              // Route real Google Workspace or Third-Party OAuth automation
-              const isGoogleTool = [
-                'drive_search_files',
-                'drive_create_folder',
-                'gmail_search_inbox',
-                'gmail_send_email',
-                'calendar_list_events',
-                'calendar_create_event',
-              ].includes(tool.name);
-
-              if (isGoogleTool && googleAccounts.length > 0) {
-                const hint = tool.args.accountEmail ? String(tool.args.accountEmail) : undefined;
-                const matched = getActiveGoogleAccount(hint) ?? googleAccounts[0];
-                const isReadOnly =
-                  tool.name === 'drive_search_files' ||
-                  tool.name === 'gmail_search_inbox' ||
-                  tool.name === 'calendar_list_events';
-
-                const extAction: PendingExternalAction = {
-                  id: `ext-${Date.now()}`,
-                  serviceLabel: tool.name.startsWith('gmail')
-                    ? 'Gmail'
-                    : tool.name.startsWith('drive')
-                    ? 'Google Drive'
-                    : 'Google Calendar',
-                  providerType: 'google',
-                  providerId: 'google',
-                  actionName: tool.name,
-                  title:
-                    tool.name === 'gmail_send_email'
-                      ? 'Send Email via Gmail'
-                      : tool.name === 'drive_create_folder'
-                      ? 'Create Google Drive Folder'
-                      : tool.name === 'calendar_create_event'
-                      ? 'Create Google Calendar Event'
-                      : tool.name === 'drive_search_files'
-                      ? 'Search Google Drive'
-                      : tool.name === 'gmail_search_inbox'
-                      ? 'Search Gmail Inbox'
-                      : 'List Google Calendar Events',
-                  description: tool.summary || 'Confirm this Google Workspace operation.',
-                  details: Object.entries(tool.args)
-                    .filter(([, v]) => v !== undefined && v !== '')
-                    .map(([k, v]) => ({ label: k, value: String(v) })),
-                  availableAccounts: googleAccounts.map((a) => ({
-                    id: a.email,
-                    label: a.email,
-                    sublabel: a.displayName,
-                  })),
-                  selectedAccountId: matched.email,
-                  sensitive: !isReadOnly,
-                  params: tool.args,
-                };
-
-                if (isReadOnly && (googleAccounts.length === 1 || hint)) {
-                  void runVerifiedExternalAction(extAction, matched.email);
-                } else {
-                  setPendingAction(extAction);
-                }
-              } else if (
-                ['github_create_repo', 'github_upload_file', 'youtube_upload_video'].includes(tool.name)
-              ) {
-                const providerId = tool.name.startsWith('youtube') ? 'youtube' : 'github';
-                const accounts = (oauthOverview?.accounts ?? []).filter(
-                  (a) => a.providerId === providerId
-                );
-                if (accounts.length > 0) {
-                  const defaultAcc = accounts.find((a) => a.isDefault) ?? accounts[0];
-                  setPendingAction({
-                    id: `ext-${Date.now()}`,
-                    serviceLabel: providerId === 'youtube' ? 'YouTube' : 'GitHub',
-                    providerType: 'third_party',
-                    providerId,
-                    actionName: tool.name,
-                    title:
-                      tool.name === 'github_create_repo'
-                        ? `Create GitHub Repository "${String(tool.args.name ?? '')}"`
-                        : tool.name === 'github_upload_file'
-                        ? `Upload "${String(tool.args.filePath ?? '')}" to GitHub`
-                        : `Upload Video to YouTube`,
-                    description: tool.summary || `Confirm this official ${providerId} API action.`,
-                    details: Object.entries(tool.args)
-                      .filter(([, v]) => v !== undefined && v !== '')
-                      .map(([k, v]) => ({ label: k, value: String(v) })),
-                    availableAccounts: accounts.map((a) => ({
-                      id: a.accountId,
-                      label: a.handle,
-                      sublabel: a.displayName,
-                    })),
-                    selectedAccountId: defaultAcc.accountId,
-                    sensitive: true,
-                    params: tool.args,
-                  });
-                }
-              }
-            }
-          }
+        if (res.usage) {
+          recordUsage(res.usage.promptTokens, res.usage.outputTokens);
         }
 
-        if (data.usage) {
-          recordUsage(data.usage.promptTokens ?? 0, data.usage.outputTokens ?? 0);
-        }
-
-        const reply = String(data.reply ?? 'Ready, sir.');
-        const replyLang: DetectedLanguage =
-          data.detectedLanguage && data.detectedLanguage.code && data.detectedLanguage.code !== 'unclear'
-            ? data.detectedLanguage
-            : parsed.detectedLanguage;
+        const reply = res.reply;
+        const replyLang = parsed.detectedLanguage;
         if (replyLang.code !== 'unclear') {
           setActiveLanguage(replyLang);
         }
 
-        pushMessage({
-          role: 'assistant',
-          text: reply,
-          source: source === 'voice' ? 'voice' : 'text',
-          tools: data.executedTools,
-        });
+        lastAssistantReplyRef.current = reply;
+        if (streamBubbleAdded) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === streamMsgId ? { ...m, text: reply } : m))
+          );
+        } else {
+          pushMessage({
+            role: 'assistant',
+            text: reply,
+            source: source === 'voice' ? 'voice' : 'text',
+          });
+        }
+
         appendActivity('ai', 'Response Delivered', `${replyLang.label}: ${trimmed.slice(0, 60)}`, 'success');
         setAssistantState(liveConnected || wakeActiveRef.current ? 'LISTENING' : 'IDLE');
+        setLiveStatusDetail(
+          liveConnected
+            ? 'Live Voice active — streaming through J.A.R.V.I.S. server.'
+            : wakeActiveRef.current
+            ? 'Standby active — listening for "Hey Jarvis" hands-free.'
+            : ''
+        );
 
         void speakIfDesired(reply, source === 'voice', replyLang, false);
       } catch (err) {
@@ -1690,7 +1512,6 @@ export default function App() {
     },
     [
       appendActivity,
-      buildConnectedServicesContext,
       deviceEnv,
       googleAccounts,
       handleRunRoutine,
@@ -1706,10 +1527,8 @@ export default function App() {
       pushMessage,
       recordUsage,
       routines,
-      runVerifiedExternalAction,
       security.memoryEnabled,
       security.privacyMode,
-      serverHealthy,
       speakIfDesired,
       stopWakeWord,
       tasks,
@@ -2087,23 +1906,6 @@ export default function App() {
           <SecurityPermissionsHub
             security={security}
             activityLogs={activityLogs}
-            serverUrl={serverUrl}
-            serverHealthy={serverHealthy}
-            onUpdateServerUrl={async (nextRawUrl) => {
-              const saved = saveServerUrl(nextRawUrl);
-              if (!saved.ok) return { ok: false, error: saved.error };
-              setServerUrl(saved.url);
-              const healthy = await probeServerHealth(saved.url);
-              appendActivity(
-                'security',
-                saved.url ? 'Server URL Updated' : 'Server URL Reset',
-                saved.url
-                  ? `${saved.url} (${healthy ? 'Connected' : 'Local fallback until reachable'})`
-                  : 'Using default app origin / standalone offline mode',
-                healthy ? 'success' : 'info'
-              );
-              return { ok: true, url: saved.url, healthy };
-            }}
             onUpdateSecurity={handleUpdateSecurity}
             onEmergencyStop={handleEmergencyStop}
             onLogActivity={(action, detail, outcome) =>

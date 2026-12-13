@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState } from 'react';
 import {
   ShieldCheck,
   OctagonAlert,
@@ -8,23 +8,30 @@ import {
   CheckCircle2,
   AlertTriangle,
   Activity,
-  Server,
-  RefreshCw,
+  Eye,
+  EyeOff,
+  Loader2,
   RotateCcw,
+  Sparkles,
 } from 'lucide-react';
 import { ActivityLogEntry, SecurityConfig } from '../types/jarvis';
 import { ANDROID_CAPABILITIES } from '../utils/androidBridge';
 import { generateSalt, hashPin } from '../services/storage';
-import { testServerConnection } from '../utils/serverConfig';
+import {
+  clearCustomApiKey,
+  formatVerificationSummary,
+  getCustomApiKey,
+  maskApiKey,
+  saveCustomApiKey,
+  toDisplayString,
+  validateApiKeyFormat,
+  verifyGeminiApiKey,
+  type VerifyKeyChecks,
+} from '../utils/geminiClient';
 
 interface SecurityPermissionsHubProps {
   security: SecurityConfig;
   activityLogs: ActivityLogEntry[];
-  serverUrl: string;
-  serverHealthy: boolean | null;
-  onUpdateServerUrl: (
-    nextRawUrl: string
-  ) => Promise<{ ok: true; url: string; healthy: boolean } | { ok: false; error: string }>;
   onUpdateSecurity: (next: SecurityConfig) => void;
   onEmergencyStop: () => void;
   onLogActivity: (action: string, detail: string, outcome: 'success' | 'blocked' | 'error' | 'info') => void;
@@ -33,85 +40,104 @@ interface SecurityPermissionsHubProps {
 export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
   security,
   activityLogs,
-  serverUrl,
-  serverHealthy,
-  onUpdateServerUrl,
   onUpdateSecurity,
   onEmergencyStop,
   onLogActivity,
 }) => {
   const [activeTab, setActiveTab] = useState<'security' | 'permissions'>('security');
-  const [serverDraft, setServerDraft] = useState(serverUrl);
-  const [serverBusy, setServerBusy] = useState<'saving' | 'testing' | null>(null);
-  const [serverFeedback, setServerFeedback] = useState<{
+  const [savedCustomKey, setSavedCustomKey] = useState<string>(() => getCustomApiKey());
+  const [keyDraft, setKeyDraft] = useState('');
+  const [showKey, setShowKey] = useState(false);
+  const [verifyingKey, setVerifyingKey] = useState(false);
+  const [keyFeedback, setKeyFeedback] = useState<{
     tone: 'success' | 'error' | 'info';
     text: string;
+    checks?: VerifyKeyChecks;
   } | null>(null);
   const [newPin, setNewPin] = useState('');
   const [pinMessage, setPinMessage] = useState<string | null>(null);
   const [permStates, setPermStates] = useState<Record<string, { status: string; ok: boolean }>>({});
 
-  useEffect(() => {
-    setServerDraft(serverUrl);
-  }, [serverUrl]);
-
-  const handleSaveServerUrl = async (e: React.FormEvent) => {
+  const handleVerifyAndSaveKey = async (e: React.FormEvent) => {
     e.preventDefault();
-    setServerBusy('saving');
-    setServerFeedback(null);
-    const result = await onUpdateServerUrl(serverDraft);
-    setServerBusy(null);
-    if (!result.ok) {
-      setServerFeedback({ tone: 'error', text: result.error });
+    setKeyFeedback(null);
+
+    const formatCheck = validateApiKeyFormat(keyDraft);
+    if (!formatCheck.ok) {
+      setKeyFeedback({
+        tone: 'error',
+        text: formatCheck.error,
+        checks: {
+          format: { ok: false, detail: formatCheck.error },
+          textModel: { ok: false, detail: 'Skipped' },
+          liveVoice: { ok: false, detail: 'Skipped' },
+        },
+      });
       return;
     }
-    setServerDraft(result.url);
-    if (!result.url) {
-      setServerFeedback({
-        tone: 'info',
-        text: 'Cleared custom server URL. Using default app origin / standalone APK local mode.',
-      });
-    } else if (result.healthy) {
-      setServerFeedback({
-        tone: 'success',
-        text: `Saved and connected to ${result.url}.`,
-      });
-    } else {
-      setServerFeedback({
-        tone: 'info',
-        text: `Saved ${result.url}. Server is currently unreachable or in limited mode — local offline commands remain active.`,
-      });
+
+    setVerifyingKey(true);
+    try {
+      const result = await verifyGeminiApiKey(formatCheck.key);
+      if (!result.ok || !result.verified) {
+        const msg = toDisplayString(result.error, 'API key verification failed.');
+        setKeyFeedback({
+          tone: 'error',
+          text: `Verification failed: ${msg}`,
+          checks: result.checks,
+        });
+        onLogActivity('API Key Verification Failed', msg, 'error');
+        return;
+      }
+
+      const saved = saveCustomApiKey(formatCheck.key);
+      if (!saved.ok) {
+        setKeyFeedback({ tone: 'error', text: saved.error });
+        return;
+      }
+      setSavedCustomKey(saved.key);
+      setKeyDraft('');
+      const successMsg = formatVerificationSummary(result, `Custom key ${maskApiKey(saved.key)}`);
+      setKeyFeedback({ tone: 'success', text: successMsg, checks: result.checks });
+      onLogActivity('Custom API Key Verified', successMsg, 'success');
+    } finally {
+      setVerifyingKey(false);
     }
   };
 
-  const handleTestServerUrl = async () => {
-    setServerBusy('testing');
-    setServerFeedback(null);
-    const probe = await testServerConnection(serverDraft);
-    setServerBusy(null);
-    setServerFeedback({
-      tone: probe.ok ? (probe.intelligenceReady ? 'success' : 'info') : 'error',
-      text: probe.detail,
+  const handleVerifyActiveKey = async () => {
+    setKeyFeedback(null);
+    setVerifyingKey(true);
+    try {
+      const result = await verifyGeminiApiKey();
+      if (!result.ok || !result.verified) {
+        const msg = toDisplayString(result.error, 'Active API key check failed.');
+        setKeyFeedback({
+          tone: 'error',
+          text: `Check failed: ${msg}`,
+          checks: result.checks,
+        });
+        onLogActivity('Active Key Check Failed', msg, 'error');
+        return;
+      }
+      const sourceLabel = result.mode === 'custom' ? 'Custom key' : 'Default server key';
+      const successMsg = formatVerificationSummary(result, sourceLabel);
+      setKeyFeedback({ tone: 'success', text: successMsg, checks: result.checks });
+      onLogActivity('Active Key Verified', successMsg, 'success');
+    } finally {
+      setVerifyingKey(false);
+    }
+  };
+
+  const handleResetToDefaultKey = () => {
+    clearCustomApiKey();
+    setSavedCustomKey('');
+    setKeyDraft('');
+    setKeyFeedback({
+      tone: 'info',
+      text: 'Switched back to the built-in default server key.',
     });
-    onLogActivity(
-      'Server Connection Test',
-      `${probe.resolvedUrl} — ${probe.detail}`,
-      probe.ok ? 'success' : 'error'
-    );
-  };
-
-  const handleResetServerUrl = async () => {
-    setServerBusy('saving');
-    setServerFeedback(null);
-    const result = await onUpdateServerUrl('');
-    setServerBusy(null);
-    if (result.ok) {
-      setServerDraft('');
-      setServerFeedback({
-        tone: 'info',
-        text: 'Restored default connection (same-origin web or standalone APK local mode).',
-      });
-    }
+    onLogActivity('API Key Reset', 'Reverted to default server Gemini key', 'info');
   };
 
   const handleSetPin = async (e: React.FormEvent) => {
@@ -179,13 +205,48 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
         onLogActivity('Permission Denied', `Camera: ${msg}`, 'blocked');
       }
     } else if (id === 'files') {
+      if (window.JarvisAndroidBridge?.requestAllStartupPermissions) {
+        window.JarvisAndroidBridge.requestAllStartupPermissions();
+      }
       setPermStates((p) => ({
         ...p,
         [id]: {
-          status: 'Active on demand via System File Picker (no broad disk permission requested).',
+          status: 'Active on demand via System File Picker (or Android Media permissions in APK).',
           ok: true,
         },
       }));
+    } else if (id === 'location') {
+      if (window.JarvisAndroidBridge?.requestAllStartupPermissions) {
+        window.JarvisAndroidBridge.requestAllStartupPermissions();
+        setPermStates((p) => ({
+          ...p,
+          [id]: { status: 'Requested via native Android runtime permissions dialog.', ok: true },
+        }));
+        onLogActivity('Permission Requested', 'Native Android Location runtime prompt triggered', 'info');
+        return;
+      }
+      if (!navigator.geolocation) {
+        setPermStates((p) => ({
+          ...p,
+          [id]: { status: 'Geolocation unavailable in this browser environment.', ok: false },
+        }));
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        () => {
+          setPermStates((p) => ({ ...p, [id]: { status: 'Granted by browser', ok: true } }));
+          onLogActivity('Permission Granted', 'Browser Location confirmed', 'success');
+        },
+        (err) => {
+          const msg = err.message || 'Denied';
+          setPermStates((p) => ({
+            ...p,
+            [id]: { status: `Denied (${msg}). Enable in browser site settings.`, ok: false },
+          }));
+          onLogActivity('Permission Denied', `Location: ${msg}`, 'blocked');
+        },
+        { timeout: 8000 }
+      );
     }
   };
 
@@ -194,10 +255,10 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-800 bg-[#080E1E] p-5">
         <div>
           <h2 className="font-display text-lg font-semibold text-slate-100">
-            Settings, Server URL & Security Center
+            Settings & Security Center
           </h2>
           <p className="text-xs text-slate-400">
-            Configure your J.A.R.V.I.S. server URL for APK or cloud connectivity, manage hardware kill switches, and review permissions.
+            Configure PIN lock, hardware kill switches, privacy controls, and review permissions and activity logs.
           </p>
         </div>
 
@@ -239,78 +300,97 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
 
       {activeTab === 'security' ? (
         <div className="space-y-6">
-          {/* Server URL Configuration Card */}
+          {/* Optional Personal Fallback API Key Card */}
           <section className="rounded-xl border border-sky-500/25 bg-[#080E1E] p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-1">
                 <div className="flex items-center gap-2">
-                  <Server className="h-4 w-4 text-sky-400" />
+                  <KeyRound className="h-4 w-4 text-sky-400" />
                   <h3 className="font-display text-base font-semibold text-slate-100">
-                    Server URL
+                    Gemini API Key (Optional Fallback)
                   </h3>
                 </div>
                 <p className="text-xs text-slate-400">
-                  Enter your deployed J.A.R.V.I.S. server URL to connect the Android APK or web client to live cloud AI, Live Voice, and Vision. Leave empty for default / standalone offline mode.
+                  J.A.R.V.I.S. works out of the box using the default server key. If credits run out, paste your own Gemini API key below—we verify it live before saving.
                 </p>
               </div>
               <span
+                data-testid="settings-key-mode"
                 className={`text-xs font-mono px-2.5 py-1 rounded-md border whitespace-nowrap ${
-                  serverHealthy
-                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                    : 'border-slate-700 bg-slate-900 text-slate-300'
+                  savedCustomKey
+                    ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
+                    : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                 }`}
               >
-                {serverHealthy ? 'Cloud Server Connected' : 'Standalone / Local Mode'}
+                {savedCustomKey ? 'Custom Key Active' : 'Server Default'}
               </span>
             </div>
 
-            <form onSubmit={handleSaveServerUrl} className="space-y-3">
+            <form onSubmit={(e) => void handleVerifyAndSaveKey(e)} className="space-y-3">
               <div>
                 <label
-                  htmlFor="jarvis-server-url-input"
+                  htmlFor="jarvis-fallback-api-key-input"
                   className="block text-xs font-medium text-slate-300 mb-1.5"
                 >
-                  Backend Server URL
+                  Your Personal Gemini API Key
                 </label>
                 <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    id="jarvis-server-url-input"
-                    type="text"
-                    inputMode="url"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    value={serverDraft}
-                    onChange={(e) => setServerDraft(e.target.value)}
-                    placeholder="https://your-jarvis-server.run.app"
-                    className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-[#050811] px-3.5 py-2.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
-                  />
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      id="jarvis-fallback-api-key-input"
+                      type={showKey ? 'text' : 'password'}
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={keyDraft}
+                      onChange={(e) => setKeyDraft(e.target.value)}
+                      placeholder="Paste your API key here"
+                      className="w-full rounded-lg border border-slate-700 bg-[#050811] pl-3.5 pr-10 py-2.5 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      aria-label={showKey ? 'Hide API key' : 'Show API key'}
+                      onClick={() => setShowKey((prev) => !prev)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+
                   <div className="flex flex-wrap sm:flex-nowrap gap-2">
                     <button
                       type="submit"
-                      disabled={serverBusy !== null}
-                      className="rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      disabled={verifyingKey}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2.5 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      {serverBusy === 'saving' ? 'Saving...' : 'Save URL'}
+                      {verifyingKey ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      )}
+                      <span>Verify & Save</span>
                     </button>
+
                     <button
                       type="button"
-                      disabled={serverBusy !== null}
-                      onClick={() => void handleTestServerUrl()}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3.5 py-2.5 text-xs font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      disabled={verifyingKey}
+                      onClick={() => void handleVerifyActiveKey()}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                     >
-                      <RefreshCw className={`h-3.5 w-3.5 ${serverBusy === 'testing' ? 'animate-spin' : ''}`} />
-                      <span>{serverBusy === 'testing' ? 'Testing...' : 'Test Connection'}</span>
+                      <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                      <span>Test Active Key</span>
                     </button>
-                    {serverUrl && (
+
+                    {savedCustomKey && (
                       <button
                         type="button"
-                        disabled={serverBusy !== null}
-                        onClick={() => void handleResetServerUrl()}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2.5 text-xs text-slate-300 hover:text-slate-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                        disabled={verifyingKey}
+                        onClick={handleResetToDefaultKey}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200 hover:bg-rose-500/20 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                       >
                         <RotateCcw className="h-3.5 w-3.5" />
-                        <span>Reset</span>
+                        <span>Use Server Key</span>
                       </button>
                     )}
                   </div>
@@ -319,34 +399,63 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
 
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                 <span>
-                  Active endpoint:{' '}
-                  <code className="font-mono text-sky-300">
-                    {serverUrl || 'Default (current origin / APK offline engine)'}
-                  </code>
+                  Active source:{' '}
+                  <code className="font-mono text-sky-300">{maskApiKey(savedCustomKey)}</code>
                 </span>
-                <span>Saved locally on this device · No API keys required</span>
+                <span>All requests still route through the J.A.R.V.I.S. server</span>
               </div>
 
-              {serverFeedback && (
-                <p
+              {keyFeedback && (
+                <div
                   role="status"
-                  className={`text-xs flex items-center gap-1.5 ${
-                    serverFeedback.tone === 'success'
-                      ? 'text-emerald-400'
-                      : serverFeedback.tone === 'error'
-                      ? 'text-rose-400'
-                      : 'text-sky-300'
+                  data-testid="settings-key-feedback"
+                  className={`text-xs rounded-lg border px-3 py-2.5 space-y-2 ${
+                    keyFeedback.tone === 'success'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                      : keyFeedback.tone === 'error'
+                      ? 'border-rose-500/35 bg-rose-500/10 text-rose-300'
+                      : 'border-sky-500/30 bg-sky-500/10 text-sky-300'
                   }`}
                 >
-                  {serverFeedback.tone === 'success' ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  ) : serverFeedback.tone === 'error' ? (
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <Server className="h-3.5 w-3.5 shrink-0" />
+                  <div className="flex items-center gap-1.5">
+                    {keyFeedback.tone === 'success' ? (
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                    ) : keyFeedback.tone === 'error' ? (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <KeyRound className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{toDisplayString(keyFeedback.text)}</span>
+                  </div>
+                  {keyFeedback.checks && (
+                    <div
+                      data-testid="settings-key-checks"
+                      className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 border-t border-white/10 text-[11px] font-mono"
+                    >
+                      {(
+                        [
+                          { label: 'Format Check', item: keyFeedback.checks.format },
+                          { label: 'Text & Vision', item: keyFeedback.checks.textModel },
+                          { label: 'Live Voice', item: keyFeedback.checks.liveVoice },
+                        ] as const
+                      ).map(({ label, item }) => (
+                        <div
+                          key={label}
+                          className="flex items-center justify-between gap-2 rounded bg-[#050811]/70 px-2.5 py-1.5"
+                        >
+                          <span className="text-slate-300">{label}</span>
+                          <span className={item.ok ? 'text-emerald-400' : 'text-amber-300'}>
+                            {item.ok
+                              ? item.latencyMs
+                                ? `PASS (${item.latencyMs}ms)`
+                                : 'PASS'
+                              : 'FAIL'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   )}
-                  <span>{serverFeedback.text}</span>
-                </p>
+                </div>
               )}
             </form>
           </section>
@@ -517,12 +626,14 @@ export const SecurityPermissionsHub: React.FC<SecurityPermissionsHubProps> = ({
                     {activityLogs.map((log) => (
                       <tr key={log.id} className="hover:bg-slate-900/40">
                         <td className="py-2.5 pr-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                          {log.timestamp}
+                          {toDisplayString(log.timestamp)}
                         </td>
                         <td className="py-2.5 px-2 font-medium text-slate-200 whitespace-nowrap">
-                          {log.action}
+                          {toDisplayString(log.action)}
                         </td>
-                        <td className="py-2.5 px-2 text-slate-400">{log.detail}</td>
+                        <td className="py-2.5 px-2 text-slate-400">
+                          {toDisplayString(log.detail)}
+                        </td>
                         <td className="py-2.5 pl-2 text-right font-mono capitalize whitespace-nowrap">
                           <span
                             className={

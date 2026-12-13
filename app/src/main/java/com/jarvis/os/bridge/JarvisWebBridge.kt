@@ -24,6 +24,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.jarvis.os.permissions.StartupPermissionManager
 import com.jarvis.os.service.JarvisWakeWordService
 import org.json.JSONObject
 import java.util.Locale
@@ -34,10 +35,12 @@ import java.util.Locale
  * - Built-in Android SpeechRecognizer for Live Voice (zero API keys)
  * - Built-in Android TextToSpeech with English/Hindi/Urdu/Hinglish locale matching
  * - Real BatteryManager & hardware telemetry + Flashlight control + Settings shortcuts
+ * - Runtime permission status inspection and re-request bridge
  */
 class JarvisWebBridge(
     private val activity: Activity,
-    private val webView: WebView
+    private val webView: WebView,
+    private val onRequestAllPermissions: (() -> Unit)? = null
 ) : TextToSpeech.OnInitListener {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -460,8 +463,37 @@ class JarvisWebBridge(
     }
 
     @JavascriptInterface
+    fun requestAllStartupPermissions(): Boolean {
+        val handler = onRequestAllPermissions
+        if (handler != null) {
+            activity.runOnUiThread { handler.invoke() }
+            return true
+        }
+        val missing = StartupPermissionManager.getMissingPermissions(activity)
+        if (missing.isEmpty()) return true
+        StartupPermissionManager.recordPermissionsRequested(activity, missing)
+        ActivityCompat.requestPermissions(activity, missing.toTypedArray(), 9003)
+        return true
+    }
+
+    @JavascriptInterface
+    fun getRuntimePermissionsStatus(): String {
+        return StartupPermissionManager.buildStatusJson(activity)
+    }
+
+    @JavascriptInterface
     fun requestBatteryOptimizationExemption(): Boolean {
         return openAndroidSettings("battery")
+    }
+
+    fun emitPermissionsUpdatedToWeb(statusJson: String) {
+        val escaped = JSONObject.quote(statusJson)
+        activity.runOnUiThread {
+            webView.evaluateJavascript(
+                "window.__jarvisOnPermissionsChanged && window.__jarvisOnPermissionsChanged($escaped);",
+                null
+            )
+        }
     }
 
     fun emitVoiceCommandToWeb(transcript: String, isWakeOnly: Boolean) {

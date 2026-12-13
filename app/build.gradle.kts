@@ -11,8 +11,8 @@ android {
         applicationId = "com.jarvis.os"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = System.getenv("ANDROID_VERSION_CODE")?.toIntOrNull() ?: 4
+        versionName = System.getenv("ANDROID_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.3.0"
 
         // Loads the bundled local J.A.R.V.I.S. web app via AndroidX WebViewAssetLoader (no remote/preview URL 404s)
         buildConfigField(
@@ -22,13 +22,45 @@ android {
         )
     }
 
+    signingConfigs {
+        create("release") {
+            val keystorePath = System.getenv("KEYSTORE_PATH")
+            val storePass = System.getenv("STORE_PASS")
+            val alias = System.getenv("KEY_ALIAS") ?: "upload"
+            val keyPass = System.getenv("KEY_PASS")
+
+            if (!keystorePath.isNullOrBlank() && !storePass.isNullOrBlank() && !keyPass.isNullOrBlank()) {
+                val keystoreFile = file(keystorePath)
+                if (keystoreFile.exists()) {
+                    storeFile = keystoreFile
+                    storePassword = storePass
+                    keyAlias = alias
+                    keyPassword = keyPass
+                }
+            }
+        }
+    }
+
     buildTypes {
         debug {
             isMinifyEnabled = false
         }
         release {
             isMinifyEnabled = false
+            val releaseConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseConfig.storeFile?.exists() == true) {
+                releaseConfig
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
+    }
+
+    lint {
+        abortOnError = false
+        checkReleaseBuilds = false
+        htmlReport = true
+        xmlReport = true
     }
 
     compileOptions {

@@ -10,6 +10,7 @@ import {
   VoiceSettings,
   WorkspaceFile,
 } from '../types/jarvis';
+import { toDisplayString } from '../utils/geminiClient';
 
 const STORAGE_KEYS = {
   voice: 'jarvis_voice_settings_v1',
@@ -257,18 +258,89 @@ function safeWrite<T>(key: string, value: T): void {
   }
 }
 
+export function sanitizeActivityLogs(raw: unknown): ActivityLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const validCategories = new Set(['voice', 'ai', 'tool', 'files', 'agent', 'routine', 'security']);
+  const validOutcomes = new Set(['success', 'blocked', 'error', 'info']);
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry, idx) => ({
+      id: toDisplayString(entry.id, `act-recovered-${idx}`),
+      timestamp: toDisplayString(entry.timestamp, ''),
+      category: (validCategories.has(String(entry.category))
+        ? String(entry.category)
+        : 'ai') as ActivityLogEntry['category'],
+      action: toDisplayString(entry.action, 'Event'),
+      detail: toDisplayString(entry.detail, ''),
+      outcome: (validOutcomes.has(String(entry.outcome))
+        ? String(entry.outcome)
+        : 'info') as ActivityLogEntry['outcome'],
+    }));
+}
+
+function sanitizeTasks(raw: unknown): TaskItem[] {
+  if (!Array.isArray(raw)) return SEED_TASKS;
+  return raw
+    .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+    .map((t, idx) => ({
+      ...(t as unknown as TaskItem),
+      id: toDisplayString(t.id, `task-${idx}`),
+      title: toDisplayString(t.title, 'Task'),
+      description: toDisplayString(t.description, ''),
+      logs: Array.isArray(t.logs) ? t.logs.map((l) => toDisplayString(l, '')) : [],
+      checkpoints: Array.isArray(t.checkpoints)
+        ? t.checkpoints
+            .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+            .map((c, cIdx) => ({
+              id: toDisplayString(c.id, `cp-${idx}-${cIdx}`),
+              label: toDisplayString(c.label, 'Step'),
+              completed: Boolean(c.completed),
+              timestamp: c.timestamp !== undefined ? toDisplayString(c.timestamp, '') : undefined,
+            }))
+        : [],
+    }));
+}
+
+function sanitizeMemories(raw: unknown): MemoryEntry[] {
+  if (!Array.isArray(raw)) return SEED_MEMORIES;
+  return raw
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
+    .map((m, idx) => ({
+      ...(m as unknown as MemoryEntry),
+      id: toDisplayString(m.id, `mem-${idx}`),
+      title: toDisplayString(m.title, 'Memory'),
+      content: toDisplayString(m.content, ''),
+      project: toDisplayString(m.project, 'Personal'),
+    }));
+}
+
+function sanitizeRoutines(raw: unknown): RoutineItem[] {
+  if (!Array.isArray(raw)) return SEED_ROUTINES;
+  return raw
+    .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'))
+    .map((r, idx) => ({
+      ...(r as unknown as RoutineItem),
+      id: toDisplayString(r.id, `routine-${idx}`),
+      name: toDisplayString(r.name, 'Routine'),
+      trigger: toDisplayString(r.trigger, 'Manual'),
+      schedule: toDisplayString(r.schedule, ''),
+      condition: toDisplayString(r.condition, ''),
+      actions: Array.isArray(r.actions) ? r.actions.map((a) => toDisplayString(a, '')) : [],
+    }));
+}
+
 export const jarvisStorage = {
   getVoice: () => ({ ...DEFAULT_VOICE_SETTINGS, ...safeRead(STORAGE_KEYS.voice, DEFAULT_VOICE_SETTINGS) }),
   saveVoice: (v: VoiceSettings) => safeWrite(STORAGE_KEYS.voice, v),
 
-  getTasks: () => safeRead<TaskItem[]>(STORAGE_KEYS.tasks, SEED_TASKS),
-  saveTasks: (v: TaskItem[]) => safeWrite(STORAGE_KEYS.tasks, v),
+  getTasks: () => sanitizeTasks(safeRead<unknown>(STORAGE_KEYS.tasks, SEED_TASKS)),
+  saveTasks: (v: TaskItem[]) => safeWrite(STORAGE_KEYS.tasks, sanitizeTasks(v)),
 
-  getRoutines: () => safeRead<RoutineItem[]>(STORAGE_KEYS.routines, SEED_ROUTINES),
-  saveRoutines: (v: RoutineItem[]) => safeWrite(STORAGE_KEYS.routines, v),
+  getRoutines: () => sanitizeRoutines(safeRead<unknown>(STORAGE_KEYS.routines, SEED_ROUTINES)),
+  saveRoutines: (v: RoutineItem[]) => safeWrite(STORAGE_KEYS.routines, sanitizeRoutines(v)),
 
-  getMemories: () => safeRead<MemoryEntry[]>(STORAGE_KEYS.memories, SEED_MEMORIES),
-  saveMemories: (v: MemoryEntry[]) => safeWrite(STORAGE_KEYS.memories, v),
+  getMemories: () => sanitizeMemories(safeRead<unknown>(STORAGE_KEYS.memories, SEED_MEMORIES)),
+  saveMemories: (v: MemoryEntry[]) => safeWrite(STORAGE_KEYS.memories, sanitizeMemories(v)),
 
   getWorkspaceFiles: () => safeRead<WorkspaceFile[]>(STORAGE_KEYS.workspaceFiles, SEED_WORKSPACE_FILES),
   saveWorkspaceFiles: (v: WorkspaceFile[]) => safeWrite(STORAGE_KEYS.workspaceFiles, v),
@@ -276,8 +348,13 @@ export const jarvisStorage = {
   getManagedFiles: () => safeRead<ManagedFile[]>(STORAGE_KEYS.managedFiles, []),
   saveManagedFiles: (v: ManagedFile[]) => safeWrite(STORAGE_KEYS.managedFiles, v),
 
-  getActivity: () => safeRead<ActivityLogEntry[]>(STORAGE_KEYS.activity, []),
-  saveActivity: (v: ActivityLogEntry[]) => safeWrite(STORAGE_KEYS.activity, v.slice(0, 80)),
+  getActivity: () => {
+    const cleaned = sanitizeActivityLogs(safeRead<unknown>(STORAGE_KEYS.activity, []));
+    safeWrite(STORAGE_KEYS.activity, cleaned.slice(0, 80));
+    return cleaned;
+  },
+  saveActivity: (v: ActivityLogEntry[]) =>
+    safeWrite(STORAGE_KEYS.activity, sanitizeActivityLogs(v).slice(0, 80)),
 
   getSecurity: () => ({ ...DEFAULT_SECURITY_CONFIG, ...safeRead(STORAGE_KEYS.security, DEFAULT_SECURITY_CONFIG) }),
   saveSecurity: (v: SecurityConfig) => safeWrite(STORAGE_KEYS.security, v),

@@ -15,7 +15,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { ManagedFile } from '../types/jarvis';
-import { fetchApiJson } from '../utils/serverConfig';
+import { callGeminiServer } from '../utils/geminiClient';
 
 export interface SurroundingsRequest {
   id: number;
@@ -278,35 +278,33 @@ export const FilesVisionHub: React.FC<FilesVisionHubProps> = ({
 
     try {
       const base64 = targetImage.split(',')[1] ?? '';
-      const res = await fetchApiJson<{
-        analysis?: string;
-        error?: string;
-        usage?: { promptTokens?: number; outputTokens?: number };
-      }>('/api/vision/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: base64,
-          mimeType: targetMime,
-          prompt: targetPrompt,
-        }),
-        timeoutMs: 30000,
+      const res = await callGeminiServer({
+        parts: [
+          { text: targetPrompt },
+          {
+            inlineData: {
+              mimeType: targetMime || 'image/jpeg',
+              data: base64,
+            },
+          },
+        ],
+        timeoutMs: 45000,
       });
-      if (!res.ok || !res.data?.analysis) {
+
+      if (!res.ok || !res.reply) {
         const errMsg =
-          res.error ??
-          'Vision analysis server is offline. Connect a Server URL in Settings to describe live camera surroundings.';
+          res.error ?? 'Vision analysis did not return a description. Please try again.';
         setVisionError(errMsg);
         onLogActivity('Vision Analysis Error', errMsg, 'error');
         return { ok: false, text: errMsg };
-      } else {
-        setVisionResult(res.data.analysis);
-        if (res.data.usage) {
-          onRecordUsage(res.data.usage.promptTokens ?? 0, res.data.usage.outputTokens ?? 0);
-        }
-        onLogActivity('Vision Analysis Complete', targetPrompt.slice(0, 80), 'success');
-        return { ok: true, text: res.data.analysis };
       }
+
+      setVisionResult(res.reply);
+      if (res.usage) {
+        onRecordUsage(res.usage.promptTokens, res.usage.outputTokens);
+      }
+      onLogActivity('Vision Analysis Complete', targetPrompt.slice(0, 80), 'success');
+      return { ok: true, text: res.reply };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Network error during Vision analysis.';
       setVisionError(errMsg);

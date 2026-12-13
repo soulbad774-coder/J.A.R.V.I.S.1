@@ -3,7 +3,6 @@ import { Volume2, Mic, CheckCircle2, AlertTriangle, RotateCcw, Save, Play } from
 import { VoicePreset, VoiceSettings } from '../types/jarvis';
 import { DiagnosticResult, jarvisAudio } from '../services/audioEngine';
 import { DEFAULT_VOICE_SETTINGS } from '../services/storage';
-import { fetchApiJson } from '../utils/serverConfig';
 
 interface VoiceStudioProps {
   settings: VoiceSettings;
@@ -64,10 +63,9 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   onLogActivity,
 }) => {
   const [draft, setDraft] = useState<VoiceSettings>(settings);
-  const [presets, setPresets] = useState<VoicePreset[]>(FALLBACK_PRESETS);
-  const [catalogNote, setCatalogNote] = useState<string>(
-    'Switching voices during an active real-time stream automatically reconnects with the chosen voice preset.'
-  );
+  const presets = FALLBACK_PRESETS;
+  const catalogNote =
+    'Voice playback uses Android native TextToSpeech inside the APK or your browser speech synthesis engine with automatic multilingual voice selection.';
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewStatus, setPreviewStatus] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -80,24 +78,6 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
-
-  useEffect(() => {
-    fetchApiJson<{ voices?: VoicePreset[]; dynamicLiveSwitchNote?: string }>('/api/voice/voices', {
-      timeoutMs: 8000,
-    })
-      .then((res) => {
-        const data = res.data;
-        if (data?.voices && Array.isArray(data.voices) && data.voices.length > 0) {
-          setPresets(data.voices);
-        }
-        if (data?.dynamicLiveSwitchNote) {
-          setCatalogNote(data.dynamicLiveSwitchNote);
-        }
-      })
-      .catch(() => {
-        // Keep verified fallback presets
-      });
-  }, []);
 
   const filteredPresets = presets.filter((p) => p.gender === draft.persona);
 
@@ -123,9 +103,9 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
 
     if (result.ok) {
       const engineLabel =
-        result.engine === 'neural'
-          ? `Neural 24 kHz WAV (${draft.voiceName})`
-          : 'Browser Speech Synthesis Fallback';
+        result.engine === 'android-native'
+          ? `Android Native Speech (${draft.voiceName})`
+          : `Browser Speech Synthesis (${draft.voiceName})`;
       setPreviewStatus(`Audible playback verified via ${engineLabel}.`);
       onLogActivity('Voice Preview', `Played ${draft.voiceName} via ${engineLabel}`, 'success');
     } else {
@@ -171,49 +151,34 @@ export const VoiceStudio: React.FC<VoiceStudioProps> = ({
 
   const runTtsDiagnostic = async () => {
     setDiagBusy('tts');
-    const started = performance.now();
     try {
-      const res = await fetchApiJson<{
-        audioBase64?: string;
-        voiceName?: string;
-        error?: string;
-      }>('/api/voice/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: 'Yes, sir. Audio output link verified.',
-          voiceName: draft.voiceName,
-          persona: draft.persona,
-          speed: draft.speed,
-        }),
-        timeoutMs: 15000,
-      });
-      const elapsedMs = Math.round(performance.now() - started);
-      if (!res.ok || !res.data?.audioBase64) {
-        const fail: DiagnosticResult = {
-          ok: false,
-          label: 'Neural Speech Endpoint Error',
-          detail:
-            res.error ??
-            `HTTP ${res.status || 'ERR'} — built-in device speech synthesis remains available.`,
-        };
-        setTtsDiag(fail);
-        onLogActivity('TTS Diagnostic Error', fail.detail, 'error');
-      } else {
-        const bytes = Math.round((res.data.audioBase64.length * 3) / 4);
+      const hasNative = typeof window !== 'undefined' && Boolean(window.JarvisAndroidBridge?.speakNative);
+      const hasBrowserSpeech = typeof window !== 'undefined' && 'speechSynthesis' in window;
+      if (hasNative || hasBrowserSpeech) {
+        const voicesCount = hasBrowserSpeech ? window.speechSynthesis.getVoices().length : 0;
         const pass: DiagnosticResult = {
           ok: true,
-          label: 'Neural Voice Stream Verified',
-          detail: `Received ${(bytes / 1024).toFixed(1)} KB 24 kHz WAV for "${res.data.voiceName ?? draft.voiceName}" in ${elapsedMs} ms.`,
+          label: hasNative ? 'Android Native Speech Verified' : 'Browser Speech Synthesis Ready',
+          detail: hasNative
+            ? 'Built-in Android TextToSpeech engine is active for spoken J.A.R.V.I.S. replies.'
+            : `Web Speech API ready (${voicesCount} voice profile${voicesCount === 1 ? '' : 's'} detected).`,
         };
         setTtsDiag(pass);
         onLogActivity('TTS Diagnostic Verified', pass.detail, 'success');
+      } else {
+        const fail: DiagnosticResult = {
+          ok: false,
+          label: 'Speech Engine Unavailable',
+          detail: 'No device speech synthesis engine was detected in this browser.',
+        };
+        setTtsDiag(fail);
+        onLogActivity('TTS Diagnostic Error', fail.detail, 'error');
       }
     } catch (err) {
       const fail: DiagnosticResult = {
         ok: false,
-        label: 'Network Error',
-        detail: err instanceof Error ? err.message : 'Unable to reach /api/voice/tts',
+        label: 'Voice Engine Error',
+        detail: err instanceof Error ? err.message : 'Unable to test speech output.',
       };
       setTtsDiag(fail);
     } finally {

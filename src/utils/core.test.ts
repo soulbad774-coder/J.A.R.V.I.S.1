@@ -13,7 +13,15 @@ import { detectLanguage, detectExplicitLanguageRequest, LANGUAGE_PROFILES } from
 import { searchMarketplaceServices, searchPluginsByTask } from '../data/marketplaceCatalog';
 import { getNativeWakeServiceStatus } from './androidBridge';
 import { matchWakePhrase } from './wakeWordMatcher';
-import { normalizeServerUrl, resolveApiUrl, resolveLiveWsUrl } from './serverConfig';
+import {
+  buildJarvisChatPrompt,
+  formatVerificationSummary,
+  maskApiKey,
+  parseSseEventLine,
+  toDisplayString,
+  validateApiKeyFormat,
+} from './geminiClient';
+import { sanitizeActivityLogs } from '../services/storage';
 import { extractAutoMemories, mergeLearnedMemories } from './memoryLearner';
 
 test('wakeWordMatcher: detects exact "Hey Jarvis", inline commands, phonetic STT variants, Hindi/Urdu, and rejects false triggers', () => {
@@ -203,38 +211,92 @@ test('marketplaceCatalog: never reports external OAuth services as falsely conne
   assert.equal(activeWithGithub[0].id, 'github');
 });
 
-test('serverConfig: normalizes valid URLs, strips trailing /api paths, rejects invalid/unsafe URLs, and builds API + WS endpoints', () => {
-  const clean = normalizeServerUrl('https://jarvis.example.com/api/health/');
-  assert.equal(clean.ok, true);
-  if (clean.ok) assert.equal(clean.url, 'https://jarvis.example.com');
+test('geminiClient: parses SSE stream events, builds multilingual prompts, and safely flattens error objects', () => {
+  const chunkEvt = parseSseEventLine('data: {"chunk":"All systems online, sir."}');
+  assert.equal(chunkEvt?.chunk, 'All systems online, sir.');
+  assert.equal(chunkEvt?.done, false);
 
-  const autoHttps = normalizeServerUrl('my-jarvis.run.app');
-  assert.equal(autoHttps.ok, true);
-  if (autoHttps.ok) assert.equal(autoHttps.url, 'https://my-jarvis.run.app');
+  const doneEvt = parseSseEventLine('data: {"done":true,"usage":{"promptTokens":12,"outputTokens":8}}');
+  assert.equal(doneEvt?.done, true);
+  assert.equal(doneEvt?.usage?.promptTokens, 12);
+  assert.equal(doneEvt?.usage?.outputTokens, 8);
 
-  const localHttp = normalizeServerUrl('192.168.1.42:3000');
-  assert.equal(localHttp.ok, true);
-  if (localHttp.ok) assert.equal(localHttp.url, 'http://192.168.1.42:3000');
+  const errEvt = parseSseEventLine('data: {"error":{"code":429,"message":"Rate limit reached","status":"RESOURCE_EXHAUSTED"}}');
+  assert.equal(errEvt?.error, 'Rate limit reached');
 
-  const empty = normalizeServerUrl('');
-  assert.equal(empty.ok, true);
-  if (empty.ok) assert.equal(empty.url, '');
+  assert.equal(parseSseEventLine(': keepalive'), null);
+  assert.equal(parseSseEventLine('data: not-json'), null);
 
-  const badProto = normalizeServerUrl('javascript:alert(1)');
-  assert.equal(badProto.ok, false);
+  const prompt = buildJarvisChatPrompt({
+    message: 'Check status',
+    persona: 'male',
+    languageLabel: 'English',
+    languageCode: 'en',
+    isVoiceMode: false,
+    memories: [{ title: 'User Name', content: 'Aadil' }],
+    history: [{ role: 'user', text: 'Hello' }],
+  });
+  assert.ok(prompt.includes('J.A.R.V.I.S.'));
+  assert.ok(prompt.includes('User Name: Aadil'));
+  assert.ok(prompt.includes('User: Check status'));
 
-  const creds = normalizeServerUrl('https://user:pass@example.com');
-  assert.equal(creds.ok, false);
+  assert.equal(validateApiKeyFormat('AIzaSyExampleKey1234567890').ok, true);
+  assert.equal(validateApiKeyFormat('').ok, false);
+  assert.equal(validateApiKeyFormat('https://example.com').ok, false);
+  assert.equal(validateApiKeyFormat('key with spaces').ok, false);
+  assert.equal(maskApiKey('AIzaSyExampleKey1234567890'), 'AIzaSy••••••••7890');
+  assert.equal(maskApiKey(''), 'Default server key');
 
-  assert.equal(resolveApiUrl('/api/chat', 'https://jarvis.example.com/'), 'https://jarvis.example.com/api/chat');
   assert.equal(
-    resolveLiveWsUrl('Charon', 'male', 'https://jarvis.example.com'),
-    'wss://jarvis.example.com/ws/live?voice=Charon&persona=male'
+    formatVerificationSummary(
+      {
+        ok: true,
+        verified: true,
+        latencyMs: 920,
+        checks: {
+          format: { ok: true },
+          textModel: { ok: true, latencyMs: 600 },
+          liveVoice: { ok: true, latencyMs: 320 },
+        },
+      },
+      'Default server key'
+    ),
+    'Default server key verified (Text & Vision OK · Live Voice OK · 920ms).'
   );
   assert.equal(
-    resolveLiveWsUrl('Charon', 'male', 'http://192.168.1.42:3000'),
-    'ws://192.168.1.42:3000/ws/live?voice=Charon&persona=male'
+    formatVerificationSummary(
+      { ok: false, verified: false, error: 'API key not valid.' },
+      'Custom key'
+    ),
+    'Custom key failed: API key not valid.'
   );
+
+  assert.equal(
+    toDisplayString({ code: 400, message: 'Invalid argument.', status: 'INVALID_ARGUMENT' }),
+    'Invalid argument.'
+  );
+  assert.equal(
+    toDisplayString({ error: { code: 403, message: 'Permission denied', status: 'PERMISSION_DENIED' } }),
+    'Permission denied'
+  );
+  assert.equal(
+    toDisplayString({ code: 500, status: 'INTERNAL' }),
+    'HTTP 500 INTERNAL'
+  );
+
+  const sanitized = sanitizeActivityLogs([
+    {
+      id: 'act-1',
+      timestamp: '09:00:00',
+      category: 'ai',
+      action: 'API Failed',
+      detail: { code: 400, message: 'Structured error object stored previously', status: 'INVALID_ARGUMENT' },
+      outcome: 'error',
+    },
+  ]);
+  assert.equal(sanitized.length, 1);
+  assert.equal(typeof sanitized[0].detail, 'string');
+  assert.equal(sanitized[0].detail, 'Structured error object stored previously');
 });
 
 test('languageDetect & voiceCommands: detects Kashmiri (Koshur), handles language switching, vocabulary learning, and surroundings camera requests', () => {

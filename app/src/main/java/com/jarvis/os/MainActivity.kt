@@ -22,11 +22,13 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
 import com.jarvis.os.bridge.JarvisWebBridge
+import com.jarvis.os.permissions.StartupPermissionManager
 import com.jarvis.os.service.JarvisWakeWordService
 import java.io.ByteArrayInputStream
 
@@ -45,6 +47,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var assetLoader: WebViewAssetLoader
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var activePermissionDialog: AlertDialog? = null
+    private var rationaleRetryAttempted = false
+    private var startupPromptInFlight = false
+
+    private val startupPermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        startupPromptInFlight = false
+        handleStartupPermissionResults()
+    }
+
+    private val appSettingsLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        syncPermissionsToWeb()
+    }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -107,7 +125,9 @@ class MainActivity : AppCompatActivity() {
             settings.cacheMode = WebSettings.LOAD_DEFAULT
         }
 
-        bridge = JarvisWebBridge(this, webView)
+        bridge = JarvisWebBridge(this, webView) {
+            requestStartupPermissionsIfNeeded(forcePrompt = true)
+        }
         webView.addJavascriptInterface(bridge, "JarvisAndroidBridge")
 
         webView.webViewClient = object : WebViewClient() {
@@ -261,6 +281,147 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
         registerWakeReceiver()
         webView.loadUrl(BuildConfig.JARVIS_LOCAL_START_URL)
+
+        // Automatically check and request all required runtime permissions immediately on launch
+        if (savedInstanceState == null) {
+            requestStartupPermissionsIfNeeded(forcePrompt = false)
+        }
+    }
+
+    /**
+     * Checks all required runtime permissions for the current Android version and
+     * immediately launches the standard Android runtime permission prompt if any are missing.
+     */
+    fun requestStartupPermissionsIfNeeded(forcePrompt: Boolean = false) {
+        if (isFinishing || isDestroyed) return
+        val missing = StartupPermissionManager.getMissingPermissions(this)
+        if (missing.isEmpty()) {
+            syncPermissionsToWeb()
+            return
+        }
+
+        if (startupPromptInFlight) return
+
+        if (forcePrompt) {
+            rationaleRetryAttempted = false
+            val partition = StartupPermissionManager.partitionDeniedPermissions(this, missing)
+            if (partition.rationaleEligible.isEmpty() && partition.permanentlyDenied.isNotEmpty()) {
+                showPermanentlyDeniedDialog(
+                    permanentlyDenied = partition.permanentlyDenied,
+                    rationaleEligible = emptyList()
+                )
+                return
+            }
+        }
+
+        startupPromptInFlight = true
+        StartupPermissionManager.recordPermissionsRequested(this, missing)
+        startupPermissionsLauncher.launch(missing.toTypedArray())
+    }
+
+    private fun handleStartupPermissionResults() {
+        syncPermissionsToWeb()
+        if (isFinishing || isDestroyed) return
+
+        val stillMissing = StartupPermissionManager.getMissingPermissions(this)
+        if (stillMissing.isEmpty()) {
+            rationaleRetryAttempted = false
+            return
+        }
+
+        val partition = StartupPermissionManager.partitionDeniedPermissions(this, stillMissing)
+        if (partition.isEmpty) return
+
+        when {
+            partition.permanentlyDenied.isNotEmpty() -> {
+                showPermanentlyDeniedDialog(
+                    permanentlyDenied = partition.permanentlyDenied,
+                    rationaleEligible = partition.rationaleEligible
+                )
+            }
+            partition.rationaleEligible.isNotEmpty() && !rationaleRetryAttempted -> {
+                showPermissionRationaleDialog(partition.rationaleEligible)
+            }
+        }
+    }
+
+    private fun showPermissionRationaleDialog(deniedPermissions: List<String>) {
+        if (isFinishing || isDestroyed) return
+        val bullets = StartupPermissionManager.buildCapabilityRationaleLines(deniedPermissions)
+            .joinToString("\n")
+        val message = buildString {
+            append("J.A.R.V.I.S. uses these permissions so voice, vision, files, and smart routines work smoothly:\n\n")
+            append(bullets)
+            append("\n\nYou can grant them now or continue with limited features.")
+        }
+
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = AlertDialog.Builder(this)
+            .setTitle("Permissions Needed for J.A.R.V.I.S.")
+            .setMessage(message)
+            .setCancelable(true)
+            .setPositiveButton("Allow Permissions") { dialog, _ ->
+                dialog.dismiss()
+                rationaleRetryAttempted = true
+                startupPromptInFlight = true
+                StartupPermissionManager.recordPermissionsRequested(this, deniedPermissions)
+                startupPermissionsLauncher.launch(deniedPermissions.toTypedArray())
+            }
+            .setNegativeButton("Not Now") { dialog, _ ->
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun showPermanentlyDeniedDialog(
+        permanentlyDenied: List<String>,
+        rationaleEligible: List<String>
+    ) {
+        if (isFinishing || isDestroyed) return
+        val bullets = StartupPermissionManager.buildCapabilityRationaleLines(permanentlyDenied)
+            .joinToString("\n")
+        val message = buildString {
+            append("Some permissions were permanently denied and can only be enabled in Android App Settings:\n\n")
+            append(bullets)
+            append("\n\nOpen Settings → Permissions to enable them anytime.")
+        }
+
+        activePermissionDialog?.dismiss()
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Enable Permissions in Settings")
+            .setMessage(message)
+            .setCancelable(true)
+            .setPositiveButton("Open App Settings") { dialog, _ ->
+                dialog.dismiss()
+                try {
+                    appSettingsLauncher.launch(
+                        StartupPermissionManager.createAppSettingsIntent(packageName)
+                    )
+                } catch (_: Exception) {
+                    // Fallback gracefully if device lacks Settings handler
+                }
+            }
+            .setNegativeButton("Continue Anyway") { dialog, _ ->
+                dialog.dismiss()
+            }
+
+        if (rationaleEligible.isNotEmpty() && !rationaleRetryAttempted) {
+            builder.setNeutralButton("Retry Others") { dialog, _ ->
+                dialog.dismiss()
+                rationaleRetryAttempted = true
+                startupPromptInFlight = true
+                StartupPermissionManager.recordPermissionsRequested(this, rationaleEligible)
+                startupPermissionsLauncher.launch(rationaleEligible.toTypedArray())
+            }
+        }
+
+        activePermissionDialog = builder.show()
+    }
+
+    private fun syncPermissionsToWeb() {
+        if (this::bridge.isInitialized) {
+            bridge.emitPermissionsUpdatedToWeb(StartupPermissionManager.buildStatusJson(this))
+        }
     }
 
     private fun handleStandaloneApiRequest(path: String): WebResourceResponse {
@@ -340,6 +501,8 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(wakeEventReceiver)
         } catch (_: Exception) {
         }
+        activePermissionDialog?.dismiss()
+        activePermissionDialog = null
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         pendingWebPermissionRequest?.deny()

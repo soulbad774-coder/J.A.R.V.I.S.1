@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { TaskItem, WorkspaceFile } from '../types/jarvis';
 import { computeTaskProgress } from '../services/storage';
-import { fetchApiJson } from '../utils/serverConfig';
+import { callGeminiServer } from '../utils/geminiClient';
 
 interface DevStudioHubProps {
   workspaceFiles: WorkspaceFile[];
@@ -168,38 +168,40 @@ export const DevStudioHub: React.FC<DevStudioHubProps> = ({
     setAgentOutput(null);
 
     try {
-      const res = await fetchApiJson<{
-        output?: string;
-        error?: string;
-        usage?: { promptTokens?: number; outputTokens?: number };
-      }>('/api/agents/run', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agentRole: selectedAgent,
-          instruction: agentPrompt.trim(),
-          activeFile: activeFile?.name,
-          files: workspaceFiles.slice(0, 6).map((f) => ({
-            name: f.name,
-            language: f.language,
-            content: f.content,
-          })),
-        }),
-        timeoutMs: 30000,
+      const filesContext = workspaceFiles
+        .slice(0, 6)
+        .map((f) => `--- FILE: ${f.name} (${f.language}) ---\n${f.content}`)
+        .join('\n\n');
+
+      const promptText = [
+        `Role: J.A.R.V.I.S. ${selectedAgent} engineering agent.`,
+        activeFile ? `Active file: ${activeFile.name}` : '',
+        filesContext ? `Workspace files:\n${filesContext}` : '',
+        `Directive: ${agentPrompt.trim()}`,
+        'Return clear engineering output. If providing updated code for the active file, include a fenced code block.',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const res = await callGeminiServer({
+        parts: [{ text: promptText }],
+        timeoutMs: 45000,
       });
-      if (!res.ok || !res.data?.output) {
-        const errMsg = res.error ?? 'Agent run failed.';
+
+      if (!res.ok || !res.reply) {
+        const errMsg =
+          res.error ?? 'Coding agent did not return a response. Please try again.';
         setAgentError(errMsg);
         onLogActivity('Agent Error', `${selectedAgent}: ${errMsg}`, 'error');
       } else {
-        setAgentOutput(res.data.output);
-        if (res.data.usage) {
-          onRecordUsage(res.data.usage.promptTokens ?? 0, res.data.usage.outputTokens ?? 0);
+        setAgentOutput(res.reply);
+        if (res.usage) {
+          onRecordUsage(res.usage.promptTokens, res.usage.outputTokens);
         }
         onLogActivity('Agent Completed', `${selectedAgent} processed directive`, 'success');
       }
     } catch (err) {
-      setAgentError(err instanceof Error ? err.message : 'Network error contacting agent backend.');
+      setAgentError(err instanceof Error ? err.message : 'Network error contacting Gemini API.');
     } finally {
       setAgentBusy(false);
     }
@@ -568,7 +570,7 @@ export const DevStudioHub: React.FC<DevStudioHubProps> = ({
                   Multi-Agent Engineering System
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Dispatches real server-side specialist agents over your workspace
+                  Dispatches specialist agent requests through the J.A.R.V.I.S. Gemini server
                 </p>
               </div>
             </div>

@@ -26,6 +26,7 @@ import {
   NativeWakeServiceStatus,
 } from '../utils/androidBridge';
 import { WakeWordDiagnostics } from '../services/wakeWordEngine';
+import { toDisplayString } from '../utils/geminiClient';
 
 interface CommandHubProps {
   assistantState: AssistantState;
@@ -325,12 +326,18 @@ export const CommandHub: React.FC<CommandHubProps> = ({
                 Language: {activeLanguageLabel} · Auto-matches English, Kashmiri (Koshur), Hindi, Hinglish, Urdu
               </p>
             </div>
-            <div className="text-xs font-mono tabular-nums text-slate-400 whitespace-nowrap shrink-0">
-              {serverHealthy === true
-                ? 'Core Online'
-                : serverHealthy === false
-                ? 'Local Mode'
-                : 'Checking Core'}
+            <div
+              data-testid="connection-status"
+              className={`inline-flex items-center gap-1.5 text-xs font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                serverHealthy === true ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  serverHealthy === true ? 'bg-emerald-400' : 'bg-rose-400'
+                }`}
+              />
+              <span>{serverHealthy === true ? 'Online' : 'Offline'}</span>
             </div>
           </div>
 
@@ -372,7 +379,7 @@ export const CommandHub: React.FC<CommandHubProps> = ({
                       : 'bg-[#0E172B] border border-slate-800 text-slate-200'
                   }`}
                 >
-                  {msg.text}
+                  {toDisplayString(msg.text)}
                   {msg.tools && msg.tools.length > 0 && (
                     <div className="mt-2.5 space-y-1 border-t border-slate-800 pt-2 text-xs font-mono">
                       {msg.tools.map((t, i) => (
@@ -391,7 +398,7 @@ export const CommandHub: React.FC<CommandHubProps> = ({
                             : t.status === 'pending_confirmation'
                             ? 'Awaiting Confirmation:'
                             : 'Requires Setup:'}{' '}
-                          {t.summary}
+                          {toDisplayString(t.summary)}
                         </div>
                       ))}
                     </div>

@@ -1,6 +1,6 @@
 import React from 'react';
-import { OctagonAlert, RotateCcw, Server } from 'lucide-react';
-import { clearServerUrl } from '../utils/serverConfig';
+import { OctagonAlert, RotateCcw } from 'lucide-react';
+import { toDisplayString } from '../utils/geminiClient';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -8,8 +8,8 @@ interface ErrorBoundaryState {
 }
 
 /**
- * Top-level crash boundary so WebView / APK edge cases never leave the user
- * on a blank screen — always offers instant reload and server URL reset.
+ * Top-level crash boundary so runtime edge cases never leave the user
+ * on a blank screen — always offers instant reload recovery.
  */
 export class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -23,7 +23,7 @@ export class ErrorBoundary extends React.Component<
   static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
     return {
       hasError: true,
-      errorMessage: error instanceof Error ? error.message : 'Unexpected interface error.',
+      errorMessage: toDisplayString(error, 'Unexpected interface error.'),
     };
   }
 
@@ -38,11 +38,6 @@ export class ErrorBoundary extends React.Component<
     } catch {
       // Ignore reload failure in restricted WebViews
     }
-  };
-
-  handleResetServerAndReload = () => {
-    clearServerUrl();
-    this.handleReload();
   };
 
   render() {
@@ -69,7 +64,7 @@ export class ErrorBoundary extends React.Component<
 
           {this.state.errorMessage && (
             <p className="rounded-lg border border-slate-800 bg-[#050811] p-3 text-xs font-mono text-slate-300 break-words">
-              {this.state.errorMessage}
+              {toDisplayString(this.state.errorMessage)}
             </p>
           )}
 
@@ -81,14 +76,6 @@ export class ErrorBoundary extends React.Component<
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Reload J.A.R.V.I.S.</span>
-            </button>
-            <button
-              type="button"
-              onClick={this.handleResetServerAndReload}
-              className="flex-1 inline-flex items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 cursor-pointer"
-            >
-              <Server className="h-3.5 w-3.5" />
-              <span>Reset Server URL</span>
             </button>
           </div>
         </div>

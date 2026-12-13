@@ -43,11 +43,20 @@ export const ANDROID_CAPABILITIES: AndroidCapabilityStatus[] = [
   {
     id: 'files',
     label: 'Selected Files & Media',
-    permissionName: 'System File Picker (SAF)',
+    permissionName: 'READ_MEDIA_* / System File Picker',
     browserSupported: true,
     nativeRequired: false,
-    explanation: 'Opens user-selected images, documents, code, and archives without broad storage access.',
-    privacyImpact: 'J.A.R.V.I.S. only accesses the exact files you select.',
+    explanation: 'Opens user-selected images, video, audio, documents, and code for analysis and editing.',
+    privacyImpact: 'J.A.R.V.I.S. only processes files and media you explicitly open or attach.',
+  },
+  {
+    id: 'location',
+    label: 'Location & Context Briefings',
+    permissionName: 'ACCESS_FINE_LOCATION / ACCESS_COARSE_LOCATION',
+    browserSupported: true,
+    nativeRequired: false,
+    explanation: 'Provides location-aware briefings, local context, and location-triggered routines.',
+    privacyImpact: 'Supports approximate or precise location and can be revoked anytime in Android App Settings.',
   },
   {
     id: 'background_mic',
@@ -108,6 +117,18 @@ export interface NativeWakeServiceStatus {
   detail: string;
 }
 
+export interface NativeRuntimePermissionsStatus {
+  allGranted: boolean;
+  missingCount: number;
+  microphone: boolean;
+  camera: boolean;
+  storage: boolean;
+  location: boolean;
+  contacts: boolean;
+  notifications: boolean;
+  androidSdkInt?: number;
+}
+
 export interface JarvisAndroidBridgeApi {
   version?: string;
   androidSdkInt?: number;
@@ -126,6 +147,8 @@ export interface JarvisAndroidBridgeApi {
   resumeWakeWordStandby?: () => boolean;
   getWakeWordServiceStatus?: () => NativeWakeServiceStatus | string;
   requestAndroid15Permissions?: () => boolean;
+  requestAllStartupPermissions?: () => boolean;
+  getRuntimePermissionsStatus?: () => NativeRuntimePermissionsStatus | string;
   requestBatteryOptimizationExemption?: () => boolean;
 }
 
@@ -135,6 +158,7 @@ declare global {
     __jarvisOnWakeWordDetected?: (payload?: { phrase?: string; language?: string }) => void;
     __jarvisOnVoiceCommand?: (transcript: string) => void;
     __jarvisOnServiceStatusChanged?: (statusJson: string | NativeWakeServiceStatus) => void;
+    __jarvisOnPermissionsChanged?: (statusJson: string | NativeRuntimePermissionsStatus) => void;
     __jarvisOnNativeTtsDone?: () => void;
     __jarvisOnNativeLiveState?: (state: string, detail: string) => void;
     __jarvisOnNativeInputLevel?: (rms: number) => void;
